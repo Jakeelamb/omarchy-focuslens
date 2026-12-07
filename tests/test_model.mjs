@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -318,32 +318,99 @@ const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "focuslens-test-"))
   try {
+    const runtimeRoot = path.join(tmpDir, "run")
+    fs.mkdirSync(runtimeRoot, { recursive: true })
     const evalLog = path.join(tmpDir, "eval.log")
+    const bindsStateFile = path.join(tmpDir, "binds.json")
+    fs.writeFileSync(bindsStateFile, JSON.stringify([
+      { modmask: 64, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "999", description: "Toggle FocusLens" },
+      { modmask: 65, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "410", description: "Adjust FocusLens window" }
+    ]))
     const fakeHyprctl = path.join(tmpDir, "hyprctl")
     fs.writeFileSync(fakeHyprctl, `#!/bin/bash
 if [[ $1 == "binds" ]]; then
-  cat <<'JSON'
-[
-  {"modmask":64,"key":"R","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"999","description":"Toggle FocusLens"},
-  {"modmask":65,"key":"R","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"410","description":"Adjust FocusLens window"}
-]
-JSON
+  cat "${bindsStateFile}"
+  exit 0
+fi
+if [[ $1 == "getoption" && $2 == "binds:scroll_event_delay" ]]; then
+  echo '{"int": 250}'
+  exit 0
+fi
+if [[ $1 == "getoption" && $2 == "input:scroll_factor" ]]; then
+  echo '{"float": 1.0}'
+  exit 0
+fi
+if [[ $1 == "getoption" && $2 == "input:touchpad:scroll_factor" ]]; then
+  echo '{"float": 0.4}'
+  exit 0
+fi
+if [[ $1 == "getoption" && $2 == "decoration:blur:enabled" ]]; then
+  echo '{"bool": false}'
+  exit 0
+fi
+if [[ $1 == "getoption" && $2 == "decoration:blur:proportional" ]]; then
+  echo '{"bool": false}'
+  exit 0
+fi
+if [[ $1 == "clients" ]]; then
+  echo '[]'
   exit 0
 fi
 if [[ $1 == "eval" ]]; then
+  if [[ -n \${FAKE_BIND_SLEEP:-} && $2 == *"hl.bind("* ]]; then
+    sleep "\${FAKE_BIND_SLEEP}"
+    cat <<'JSON' > "${bindsStateFile}"
+[
+  {"modmask":0,"key":"mouse_down","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"701","description":"FocusLens glide down"},
+  {"modmask":0,"key":"mouse_up","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"702","description":"FocusLens glide up"}
+]
+JSON
+  fi
   printf '%s\n' "$2" >> "${evalLog}"
   exit 0
 fi
 exit 0
 `, { mode: 0o755 })
-    execFileSync(unbindCmd[0], unbindCmd.slice(1), {
-      env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH}` },
-      stdio: "pipe"
-    })
+    const testEnv = { ...process.env, PATH: `${tmpDir}:${process.env.PATH}`, XDG_RUNTIME_DIR: runtimeRoot }
+    execFileSync(unbindCmd[0], unbindCmd.slice(1), { env: testEnv, stdio: "pipe" })
     const logged = fs.readFileSync(evalLog, "utf8").trim()
     assert.ok(!logged.includes('hl.unbind("SUPER + R")'))
     assert.ok(logged.includes('hl.unbind("SUPER + SHIFT + R")'))
     assert.ok(logged.includes("scroll_event_delay = 250"))
+
+    fs.writeFileSync(evalLog, "")
+    fs.writeFileSync(bindsStateFile, "[]")
+    const scrollApplyCmd = ctx.buildScrollApplyCommand(0.25)
+    execFileSync(scrollApplyCmd[0], scrollApplyCmd.slice(1), { env: testEnv, stdio: "pipe" })
+    const blurEnableCmd = ctx.buildBlurEnableCommand()
+    execFileSync(blurEnableCmd[0], blurEnableCmd.slice(1), { env: testEnv, stdio: "pipe" })
+
+    const glideBindCmd = ctx.buildVerifiedBindCommand(ctx.GLIDE_SHORTCUTS, { bucket: "glide", requireAll: true, scrollDelayMs: 18 })
+    const teardownCmd = ctx.buildFinalTeardownCommand([], null, null, null)
+    const bindChild = spawn(glideBindCmd[0], glideBindCmd.slice(1), {
+      env: { ...testEnv, FAKE_BIND_SLEEP: "0.2" },
+      stdio: "pipe"
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    const teardownChild = spawn(teardownCmd[0], teardownCmd.slice(1), {
+      env: testEnv,
+      stdio: "pipe"
+    })
+    const [bindCode, teardownCode] = await Promise.all([
+      new Promise((r) => bindChild.on("exit", r)),
+      new Promise((r) => teardownChild.on("exit", r))
+    ])
+    assert.equal(bindCode, 0)
+    assert.equal(teardownCode, 0)
+    const finalLog = fs.readFileSync(evalLog, "utf8")
+    const lines = finalLog.trim().split("\n")
+    const lastLine = lines[lines.length - 1]
+    assert.ok(lastLine.includes('hl.unbind("mouse_down")'))
+    assert.ok(lastLine.includes('hl.unbind("mouse_up")'))
+    assert.ok(lastLine.includes("scroll_event_delay = 250"))
+    assert.ok(lastLine.includes("scroll_factor = 1"))
+    assert.ok(lastLine.includes("enabled = false"))
+    assert.equal(fs.existsSync(path.join(runtimeRoot, "focuslens", "runtime.json")), false)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

@@ -558,7 +558,21 @@ function filterStillOwnedTokens(ownedTokens, currentBinds) {
   return verified
 }
 
-function buildVerifiedUnbindCommand(ownedTokens, extraRestoreLua) {
+var RUNTIME_LOCK_PRELUDE = [
+  'rdir="${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}/focuslens"',
+  'mkdir -p -m 0700 "$rdir"',
+  'rfile="$rdir/runtime.json"',
+  'exec 9>"$rdir/hypr.lock"',
+  'flock -x 9',
+  'rjson=$(cat "$rfile" 2>/dev/null || echo "{}")',
+  'jq -e "type == \\"object\\"" <<<"$rjson" >/dev/null 2>&1 || rjson="{}"',
+  'save_rjson() { local tmp="$rdir/runtime.json.tmp.$$"; printf "%s\\n" "$1" > "$tmp" && mv -f "$tmp" "$rfile"; }'
+].join("\n")
+
+function buildVerifiedUnbindCommand(ownedTokens, extraRestoreLua, options) {
+  var opts = options && typeof options === "object" ? options : {}
+  var bucket = opts.bucket === "glide" ? "glide" : (opts.bucket === "shortcuts" ? "shortcuts" : "")
+  var clearDelay = opts.clearDelay === true
   var tokens = []
   if (Array.isArray(ownedTokens)) {
     for (var i = 0; i < ownedTokens.length; i++) {
@@ -576,14 +590,21 @@ function buildVerifiedUnbindCommand(ownedTokens, extraRestoreLua) {
     }
   }
   var extra = String(extraRestoreLua || "").trim()
-  if (tokens.length === 0 && !extra) return null
+  if (tokens.length === 0 && !extra && !bucket && !clearDelay) return null
   var script = [
+    RUNTIME_LOCK_PRELUDE,
     'tokens="$1"',
     'extra="$2"',
+    'bucket="$3"',
+    'clear_delay="$4"',
+    'merged="$tokens"',
+    'if [[ -n $bucket ]]; then',
+    '  merged=$(jq -cn --argjson a "$tokens" --argjson b "$(jq -c --arg k "$bucket" ".[\\$k] // []" <<<"$rjson")" \'(($a + $b) | unique_by([.combo, .modmask, .key, .dispatcher, .arg, .description]))\')',
+    'fi',
     'lua_code=""',
-    'if [[ -n $tokens && $tokens != "[]" ]]; then',
+    'if [[ -n $merged && $merged != "[]" ]]; then',
     '  binds=$(hyprctl binds -j 2>/dev/null || echo "[]")',
-    '  lua_code=$(jq -nr --argjson owned "$tokens" --argjson live "${binds:-[]}" \'',
+    '  lua_code=$(jq -nr --argjson owned "$merged" --argjson live "${binds:-[]}" \'',
     '    [ $owned[] as $t',
     '      | [ $live[] | select(((.submap // "") == "") and (.modmask == $t.modmask) and ((.key // "" | ascii_downcase) == $t.key)) ] as $m',
     '      | select(($m | length) == 1',
@@ -594,16 +615,27 @@ function buildVerifiedUnbindCommand(ownedTokens, extraRestoreLua) {
     '    ] | join("; ")',
     '  \' 2>/dev/null || true)',
     'fi',
+    'if [[ -z $extra && $clear_delay == "1" ]]; then',
+    '  saved_delay=$(jq -r ".baseDelay // empty" <<<"$rjson")',
+    '  if [[ -n $saved_delay ]]; then extra="hl.config({ binds = { scroll_event_delay = $saved_delay } })"; fi',
+    'fi',
     'if [[ -n $extra ]]; then',
     '  if [[ -n $lua_code ]]; then lua_code="$lua_code; $extra"; else lua_code="$extra"; fi',
     'fi',
-    'if [[ -n $lua_code ]]; then hyprctl eval "$lua_code" >/dev/null 2>&1 || true; fi'
+    'if [[ -n $lua_code ]]; then',
+    '  if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then exit 1; fi',
+    'fi',
+    'next_rjson="$rjson"',
+    'if [[ -n $bucket ]]; then next_rjson=$(jq -c --arg k "$bucket" ".[\\$k] = []" <<<"$next_rjson"); fi',
+    'if [[ $clear_delay == "1" ]]; then next_rjson=$(jq -c ".baseDelay = null" <<<"$next_rjson"); fi',
+    'save_rjson "$next_rjson"'
   ].join("\n")
-  return ["bash", "-c", script, "focuslens-cleanup", JSON.stringify(tokens), extra]
+  return ["bash", "-c", script, "focuslens-cleanup", JSON.stringify(tokens), extra, bucket, clearDelay ? "1" : "0"]
 }
 
 function buildVerifiedBindCommand(specs, options) {
   var opts = options && typeof options === "object" ? options : {}
+  var bucket = opts.bucket === "glide" ? "glide" : "shortcuts"
   var requireAll = opts.requireAll === true
   var scrollDelayMs = opts.scrollDelayMs !== undefined
     ? Math.round(clamp(finiteNumber(opts.scrollDelayMs, 18), 8, 100))
@@ -625,9 +657,11 @@ function buildVerifiedBindCommand(specs, options) {
   }
   if (cleanSpecs.length === 0) return null
   var script = [
+    RUNTIME_LOCK_PRELUDE,
     'specs="$1"',
     'req_all="$2"',
     'new_delay="$3"',
+    'bucket="$4"',
     'before=$(hyprctl binds -j 2>/dev/null || echo "[]")',
     'free=$(jq -cn --argjson specs "$specs" --argjson live "${before:-[]}" \'',
     '  [ $specs[] as $s',
@@ -643,7 +677,8 @@ function buildVerifiedBindCommand(specs, options) {
     'base_delay=""',
     'lua_code=$(jq -r \'[ .[] | "hl.bind(\\"" + .combo + "\\", hl.dsp.exec_cmd(\\"" + .cmd + "\\"), { description = \\"" + .desc + "\\" })" ] | join("; ")\' <<<"$free")',
     'if [[ $new_delay -gt 0 ]]; then',
-    '  base_delay=$(hyprctl getoption binds:scroll_event_delay -j 2>/dev/null | jq -r ".int // 300")',
+    '  base_delay=$(jq -r ".baseDelay // empty" <<<"$rjson")',
+    '  if [[ -z $base_delay ]]; then base_delay=$(hyprctl getoption binds:scroll_event_delay -j 2>/dev/null | jq -r ".int // 300"); fi',
     '  lua_code="hl.config({ binds = { scroll_event_delay = $new_delay } }); $lua_code"',
     'fi',
     'if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then',
@@ -651,7 +686,7 @@ function buildVerifiedBindCommand(specs, options) {
     '  exit 1',
     'fi',
     'after=$(hyprctl binds -j 2>/dev/null || echo "[]")',
-    'jq -cn --argjson specs "$free" --argjson live "${after:-[]}" --arg bd "$base_delay" \'',
+    'result=$(jq -cn --argjson specs "$free" --argjson live "${after:-[]}" --arg bd "$base_delay" \'',
     '  {',
     '    ok: true,',
     '    occupied: false,',
@@ -670,9 +705,203 @@ function buildVerifiedBindCommand(specs, options) {
     '        }',
     '    ]',
     '  }',
-    '\''
+    '\')',
+    'next_rjson=$(jq -c --arg k "$bucket" --argjson res "$result" \'',
+    '  .[$k] = ((.[$k] // []) + $res.owned | unique_by([.combo, .modmask, .key, .dispatcher, .arg, .description]))',
+    '  | if $res.baseDelay != null then .baseDelay = $res.baseDelay else . end',
+    '\' <<<"$rjson")',
+    'save_rjson "$next_rjson"',
+    'printf "%s\\n" "$result"'
   ].join("\n")
-  return ["bash", "-c", script, "focuslens-bind", JSON.stringify(cleanSpecs), requireAll ? "1" : "0", String(scrollDelayMs)]
+  return ["bash", "-c", script, "focuslens-bind", JSON.stringify(cleanSpecs), requireAll ? "1" : "0", String(scrollDelayMs), bucket]
+}
+
+function buildScrollApplyCommand(speed) {
+  var s = clamp(finiteNumber(speed, DEFAULTS.scrollSpeed), 0.08, 1.0)
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'speed="$1"',
+    'base=$(jq -c ".scrollBaseline // null" <<<"$rjson")',
+    'if [[ $base == "null" ]]; then',
+    '  m=$(hyprctl getoption input:scroll_factor -j 2>/dev/null | jq -r ".float // 1")',
+    '  t=$(hyprctl getoption input:touchpad:scroll_factor -j 2>/dev/null | jq -r ".float // 0.4")',
+    '  wins="{}"',
+    '  while IFS= read -r addr; do',
+    '    [[ $addr =~ ^0x[0-9a-fA-F]{1,20}$ ]] || continue',
+    '    wt=$(hyprctl getprop "address:$addr" scroll_touchpad 2>/dev/null | tr -d "[:space:]")',
+    '    wm=$(hyprctl getprop "address:$addr" scroll_mouse 2>/dev/null | tr -d "[:space:]")',
+    '    wins=$(jq -cn --argjson w "$wins" --arg a "$addr" --arg wt "$wt" --arg wm "$wm" --arg t "$t" --arg m "$m" \'',
+    '      ($wt | tonumber?) as $wtn | ($wm | tonumber?) as $wmn | ($t | tonumber? // 0.4) as $tn | ($m | tonumber? // 1) as $mn',
+    '      | ({} + (if $wtn != null and (($wtn - $tn) | fabs) > 0.001 then {touchpad: $wtn} else {} end) + (if $wmn != null and (($wmn - $mn) | fabs) > 0.001 then {mouse: $wmn} else {} end)) as $rec',
+    '      | if ($rec | length) > 0 then $w + {($a): $rec} else $w end',
+    '    \')',
+    '  done < <(hyprctl clients -j 2>/dev/null | jq -r ".[].address // empty")',
+    '  base=$(jq -cn --arg m "$m" --arg t "$t" --argjson w "$wins" \'{mouse: ($m | tonumber? // 1), touchpad: ($t | tonumber? // 0.4), windows: $w}\')',
+    '  rjson=$(jq -c --argjson b "$base" ".scrollBaseline = \\$b" <<<"$rjson")',
+    '  save_rjson "$rjson"',
+    'fi',
+    'lua_code=$(jq -nr --argjson b "$base" --arg s "$speed" \'',
+    '  def clamp(lo; hi): if . < lo then lo elif . > hi then hi else . end;',
+    '  def sc(v): (((v * ($s | tonumber)) | clamp(0.02; 10.0)) * 1000 | round) / 1000;',
+    '  [ "hl.config({ input = { scroll_factor = " + (sc($b.mouse) | tostring) + ", touchpad = { scroll_factor = " + (sc($b.touchpad) | tostring) + " } } })" ]',
+    '  + [ ($b.windows // {}) | to_entries[] | select(.key | test("^0x[0-9a-fA-F]{1,20}$")) | . as $e',
+    '      | (if $e.value.touchpad != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_touchpad\\", value = \\"" + (sc($e.value.touchpad) | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '      + (if $e.value.mouse != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_mouse\\", value = \\"" + (sc($e.value.mouse) | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '      | .[] ]',
+    '  | join("; ")',
+    '\')',
+    'if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then exit 1; fi',
+    'printf "%s\\n" "$base"'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-scroll-apply", String(s)]
+}
+
+function buildScrollRestoreCommand() {
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'base=$(jq -c ".scrollBaseline // null" <<<"$rjson")',
+    'if [[ $base == "null" ]]; then exit 0; fi',
+    'lua_code=$(jq -nr --argjson b "$base" \'',
+    '  [ "hl.config({ input = { scroll_factor = " + ($b.mouse | tostring) + ", touchpad = { scroll_factor = " + ($b.touchpad | tostring) + " } } })" ]',
+    '  + [ ($b.windows // {}) | to_entries[] | select(.key | test("^0x[0-9a-fA-F]{1,20}$")) | . as $e',
+    '      | (if $e.value.touchpad != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_touchpad\\", value = \\"" + ($e.value.touchpad | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '      + (if $e.value.mouse != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_mouse\\", value = \\"" + ($e.value.mouse | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '      | .[] ]',
+    '  | join("; ")',
+    '\')',
+    'if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then exit 1; fi',
+    'rjson=$(jq -c ".scrollBaseline = null" <<<"$rjson")',
+    'save_rjson "$rjson"'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-scroll-restore"]
+}
+
+function buildBlurEnableCommand() {
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'base=$(jq -c ".blurBaseline // null" <<<"$rjson")',
+    'if [[ $base == "null" ]]; then',
+    '  en=$(hyprctl getoption decoration:blur:enabled -j 2>/dev/null | jq -r ".bool // false")',
+    '  pr_raw=$(hyprctl getoption decoration:blur:proportional -j 2>/dev/null || true)',
+    '  has_pr=$(jq -r \'if has("bool") then true else false end\' <<<"$pr_raw" 2>/dev/null || echo false)',
+    '  pr=$(jq -r ".bool // false" <<<"$pr_raw" 2>/dev/null || echo false)',
+    '  base=$(jq -cn --argjson en "${en:-false}" --argjson pr "${pr:-false}" --argjson hp "${has_pr:-false}" \'{enabled: $en, proportional: $pr, hasProportional: $hp}\')',
+    '  rjson=$(jq -c --argjson b "$base" ".blurBaseline = \\$b" <<<"$rjson")',
+    '  save_rjson "$rjson"',
+    'fi',
+    'lua_code=$(jq -nr --argjson b "$base" \'',
+    '  [ (if $b.enabled then empty else "enabled = true" end),',
+    '    (if ($b.hasProportional and ($b.proportional | not)) then "proportional = true" else empty end) ]',
+    '  | if length > 0 then "hl.config({ decoration = { blur = { " + join(", ") + " } } })" else "" end',
+    '\')',
+    'if [[ -n $lua_code ]]; then',
+    '  if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then exit 1; fi',
+    'fi',
+    'printf "%s\\n" "$base"'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-blur-enable"]
+}
+
+function buildBlurRestoreCommand() {
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'base=$(jq -c ".blurBaseline // null" <<<"$rjson")',
+    'if [[ $base == "null" ]]; then exit 0; fi',
+    'lua_code=$(jq -nr --argjson b "$base" \'',
+    '  [ (if $b.enabled then empty else "enabled = false" end),',
+    '    (if ($b.hasProportional and ($b.proportional | not)) then "proportional = false" else empty end) ]',
+    '  | if length > 0 then "hl.config({ decoration = { blur = { " + join(", ") + " } } })" else "" end',
+    '\')',
+    'if [[ -n $lua_code ]]; then',
+    '  if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then exit 1; fi',
+    'fi',
+    'rjson=$(jq -c ".blurBaseline = null" <<<"$rjson")',
+    'save_rjson "$rjson"'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-blur-restore"]
+}
+
+function buildResetRuntimeJournalCommand() {
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'rm -f "$rfile"'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-reset-journal"]
+}
+
+function buildFinalTeardownCommand(fallbackTokens, fallbackDelay, fallbackScrollBaseline, fallbackBlurBaseline) {
+  var tokens = []
+  if (Array.isArray(fallbackTokens)) {
+    for (var i = 0; i < fallbackTokens.length; i++) {
+      var t = fallbackTokens[i]
+      var combo = sanitizeCombo(t && t.combo)
+      if (!combo) continue
+      tokens.push({
+        combo: combo,
+        modmask: Number(t.modmask),
+        key: String(t.key || "").toLowerCase(),
+        dispatcher: String(t.dispatcher || ""),
+        arg: String(t.arg || ""),
+        description: String(t.description || "")
+      })
+    }
+  }
+  var fallback = {
+    tokens: tokens,
+    baseDelay: fallbackDelay === null || fallbackDelay === undefined ? null : Math.round(clamp(finiteNumber(fallbackDelay, 300), 10, 1000)),
+    scrollBaseline: fallbackScrollBaseline || null,
+    blurBaseline: fallbackBlurBaseline || null
+  }
+  var script = [
+    RUNTIME_LOCK_PRELUDE,
+    'fb="$1"',
+    'all_tokens=$(jq -cn --argjson r "$rjson" --argjson f "$fb" \'(($r.shortcuts // []) + ($r.glide // []) + ($f.tokens // [])) | unique_by([.combo, .modmask, .key, .dispatcher, .arg, .description])\')',
+    'base_delay=$(jq -nr --argjson r "$rjson" --argjson f "$fb" \'($r.baseDelay // $f.baseDelay // empty)\')',
+    'scroll_base=$(jq -cn --argjson r "$rjson" --argjson f "$fb" \'($r.scrollBaseline // $f.scrollBaseline // null)\')',
+    'blur_base=$(jq -cn --argjson r "$rjson" --argjson f "$fb" \'($r.blurBaseline // $f.blurBaseline // null)\')',
+    'parts=()',
+    'if [[ $all_tokens != "[]" ]]; then',
+    '  binds=$(hyprctl binds -j 2>/dev/null || echo "[]")',
+    '  u=$(jq -nr --argjson owned "$all_tokens" --argjson live "${binds:-[]}" \'',
+    '    [ $owned[] as $t',
+    '      | [ $live[] | select(((.submap // "") == "") and (.modmask == $t.modmask) and ((.key // "" | ascii_downcase) == $t.key)) ] as $m',
+    '      | select(($m | length) == 1',
+    '        and (($m[0].dispatcher // "") == $t.dispatcher)',
+    '        and (($m[0].arg // "" | tostring) == $t.arg)',
+    '        and (($m[0].description // "") == $t.description))',
+    '      | "hl.unbind(\\"" + $t.combo + "\\")"',
+    '    ] | join("; ")',
+    '  \' 2>/dev/null || true)',
+    '  [[ -n $u ]] && parts+=("$u")',
+    'fi',
+    'if [[ -n $base_delay ]]; then parts+=("hl.config({ binds = { scroll_event_delay = $base_delay } })"); fi',
+    'if [[ $scroll_base != "null" ]]; then',
+    '  s=$(jq -nr --argjson b "$scroll_base" \'',
+    '    [ "hl.config({ input = { scroll_factor = " + ($b.mouse | tostring) + ", touchpad = { scroll_factor = " + ($b.touchpad | tostring) + " } } })" ]',
+    '    + [ ($b.windows // {}) | to_entries[] | select(.key | test("^0x[0-9a-fA-F]{1,20}$")) | . as $e',
+    '        | (if $e.value.touchpad != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_touchpad\\", value = \\"" + ($e.value.touchpad | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '        + (if $e.value.mouse != null then ["hl.dispatch(hl.dsp.window.set_prop({ prop = \\"scroll_mouse\\", value = \\"" + ($e.value.mouse | tostring) + "\\", window = \\"address:" + $e.key + "\\" }))"] else [] end)',
+    '        | .[] ]',
+    '    | join("; ")',
+    '  \')',
+    '  [[ -n $s ]] && parts+=("$s")',
+    'fi',
+    'if [[ $blur_base != "null" ]]; then',
+    '  bl=$(jq -nr --argjson b "$blur_base" \'',
+    '    [ (if $b.enabled then empty else "enabled = false" end),',
+    '      (if ($b.hasProportional and ($b.proportional | not)) then "proportional = false" else empty end) ]',
+    '    | if length > 0 then "hl.config({ decoration = { blur = { " + join(", ") + " } } })" else "" end',
+    '  \')',
+    '  [[ -n $bl ]] && parts+=("$bl")',
+    'fi',
+    'lua_code=$(IFS=";"; printf "%s" "${parts[*]}")',
+    'if [[ -n $lua_code ]]; then',
+    '  if hyprctl eval "$lua_code" >/dev/null 2>&1; then rm -f "$rfile"; fi',
+    'else',
+    '  rm -f "$rfile"',
+    'fi'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-teardown", JSON.stringify(fallback)]
 }
 
 function parseVerifiedBindResult(text) {
