@@ -1,0 +1,288 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import vm from "node:vm"
+
+const modelPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../FocusLensModel.js")
+const rawSource = fs.readFileSync(modelPath, "utf8").replace(/^\.pragma library\s*\n/, "")
+const ctx = {}
+vm.createContext(ctx)
+vm.runInContext(rawSource, ctx, { filename: modelPath })
+
+{
+  const s = ctx.defaultState(1920, 1080)
+  assert.equal(s.mode, "box")
+  assert.equal(s.height, 156)
+  assert.equal(ctx.linesForHeight(s.height, s.lineHeight), 5)
+  assert.equal(s.x, Math.round((1920 - s.width) / 2))
+  assert.equal(s.y, Math.round((1080 - s.height) / 2))
+  assert.equal(s.blurEnabled, true)
+  assert.equal(s.showGrip, true)
+  assert.equal(s.followCursor, false)
+  assert.equal(s.initialized, false)
+}
+
+{
+  assert.equal(ctx.heightForLines(3, 28), 100)
+  assert.equal(ctx.heightForLines(5, 28), 156)
+  assert.equal(ctx.heightForLines(8, 28), 240)
+  assert.equal(ctx.heightForLines(0, 28), 44)
+  assert.equal(ctx.linesForHeight(40, 28), 1)
+  assert.equal(ctx.linesForHeight(240, 28), 8)
+}
+
+{
+  const parsed = ctx.parseStateJson(JSON.stringify({
+    mode: "band",
+    x: -50,
+    y: 5000,
+    width: 10,
+    height: 10,
+    lineHeight: 999,
+    dimOpacity: 2.5,
+    feather: -10,
+    cornerRadius: 200,
+    blurEnabled: false,
+    showGrip: false,
+    followCursor: true,
+    initialized: true
+  }), 1920, 1080)
+  assert.equal(parsed.mode, "band")
+  assert.equal(parsed.width, ctx.MIN_WIDTH)
+  assert.equal(parsed.height, ctx.MIN_HEIGHT)
+  assert.equal(parsed.x, 0)
+  assert.equal(parsed.y, 1080 - ctx.MIN_HEIGHT)
+  assert.equal(parsed.lineHeight, 64)
+  assert.equal(parsed.dimOpacity, 0.92)
+  assert.equal(parsed.feather, 0)
+  assert.equal(parsed.cornerRadius, 48)
+  assert.equal(parsed.blurEnabled, false)
+  assert.equal(parsed.showGrip, false)
+  assert.equal(parsed.followCursor, true)
+  assert.equal(parsed.initialized, true)
+}
+
+{
+  const fallback = ctx.parseStateJson("{not valid json", 1440, 900)
+  assert.equal(fallback.mode, "box")
+  assert.equal(fallback.height, 156)
+  const oversized = ctx.parseStateJson("x".repeat(20000), 1440, 900)
+  assert.equal(oversized.mode, "box")
+  assert.equal(oversized.dimOpacity, 0.64)
+}
+
+const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
+
+{
+  const start = { x: 300, y: 400, width: 800, height: 156 }
+  const moved = ctx.applyHandleDrag(start, "move", 50, -40, false, 1920, 1080)
+  sameObj(moved, { x: 350, y: 360, width: 800, height: 156 })
+
+  const bandMoved = ctx.applyHandleDrag(start, "move", 120, 30, true, 1920, 1080)
+  sameObj(bandMoved, { x: 300, y: 430, width: 800, height: 156 })
+
+  const northClamped = ctx.applyHandleDrag(start, "n", 0, 500, false, 1920, 1080)
+  assert.equal(northClamped.height, ctx.MIN_HEIGHT)
+  assert.equal(northClamped.y, start.y + start.height - ctx.MIN_HEIGHT)
+
+  const nwResized = ctx.applyHandleDrag(start, "nw", -40, -30, false, 1920, 1080)
+  sameObj(nwResized, { x: 260, y: 370, width: 840, height: 186 })
+
+  const bandWestIgnored = ctx.applyHandleDrag(start, "nw", -40, -30, true, 1920, 1080)
+  sameObj(bandWestIgnored, { x: 300, y: 370, width: 800, height: 186 })
+
+  const seClamped = ctx.applyHandleDrag(start, "se", 5000, 5000, false, 1920, 1080)
+  assert.equal(seClamped.x + seClamped.width, 1920)
+  assert.equal(seClamped.y + seClamped.height, 1080)
+}
+
+{
+  const rect = { x: 200, y: 300, width: 600, height: 156 }
+  const centered = ctx.resizeCenteredHeight(rect, 240, 1920, 1080)
+  assert.equal(centered.height, 240)
+  assert.equal(centered.y, 258)
+
+  const grown = ctx.resizeRectByDelta(rect, 40, 20, false, 1920, 1080)
+  sameObj(grown, { x: 180, y: 290, width: 640, height: 176 })
+
+  const bandGrown = ctx.resizeRectByDelta(rect, 40, 20, true, 1920, 1080)
+  sameObj(bandGrown, { x: 200, y: 290, width: 600, height: 176 })
+
+  const nudged = ctx.nudgeRect(rect, -500, -500, false, 1920, 1080)
+  sameObj(nudged, { x: 0, y: 0, width: 600, height: 156 })
+}
+
+{
+  const current = { x: 0, y: 0, width: 500, height: 156 }
+  const snapped = ctx.snapToWindowRect(
+    current,
+    { at: [2020, 100], size: [900, 800] },
+    1920,
+    0,
+    1920,
+    1080
+  )
+  sameObj(snapped, { x: 108, y: 422, width: 884, height: 156 })
+
+  const invalid = ctx.snapToWindowRect(current, { at: [0, 0], size: [40, 20] }, 0, 0, 1920, 1080)
+  assert.equal(invalid, null)
+}
+
+{
+  assert.equal(ctx.followCursorY(500, 0, 156, 1080), 422)
+  assert.equal(ctx.followCursorY(10, 0, 156, 1080), 0)
+  assert.equal(ctx.followCursorY(2000, 0, 156, 1080), 924)
+  assert.equal(ctx.followCursorY(1580, 1080, 156, 1080), 422)
+}
+
+{
+  const normalGrip = ctx.gripGeometry({ x: 300, y: 400, width: 800, height: 156 }, false, 1920, 1080, 18, 52)
+  assert.equal(normalGrip.x, 1110)
+  assert.equal(normalGrip.y, 452)
+
+  const rightEdgeGrip = ctx.gripGeometry({ x: 1000, y: 400, width: 920, height: 156 }, false, 1920, 1080, 18, 52)
+  assert.ok(rightEdgeGrip.x + rightEdgeGrip.width <= 1920)
+  assert.equal(rightEdgeGrip.x, 1892)
+
+  const bandGrip = ctx.gripGeometry({ x: 0, y: 400, width: 1920, height: 156 }, true, 1920, 1080, 18, 52)
+  assert.equal(bandGrip.x, 1890)
+}
+
+{
+  const belowHud = ctx.hudPosition({ x: 400, y: 300, width: 800, height: 156 }, 1920, 1080, 420, 48)
+  assert.equal(belowHud.y, 472)
+  assert.equal(belowHud.x, 590)
+
+  const aboveHud = ctx.hudPosition({ x: 400, y: 900, width: 800, height: 156 }, 1920, 1080, 420, 48)
+  assert.equal(aboveHud.y, 836)
+}
+
+{
+  const handles = ctx.edgeHandlesGeometry({ x: 300, y: 400, width: 800, height: 156 }, false, 1920, 1080, 18, 58)
+  assert.equal(handles.top.y, 376)
+  assert.equal(handles.bottom.y, 562)
+  assert.equal(handles.left.x, 276)
+  assert.equal(handles.right.x, 1106)
+  assert.equal(handles.top.x + handles.top.width / 2, handles.bottom.x + handles.bottom.width / 2)
+
+  const edgeClamped = ctx.edgeHandlesGeometry({ x: 0, y: 0, width: 1920, height: 1080 }, false, 1920, 1080, 18, 58)
+  assert.ok(edgeClamped.top.y >= 4)
+  assert.ok(edgeClamped.left.x >= 4)
+  assert.ok(edgeClamped.bottom.y + edgeClamped.bottom.height <= 1076)
+  assert.ok(edgeClamped.right.x + edgeClamped.right.width <= 1916)
+}
+
+{
+  assert.equal(ctx.isSubstantialDrag(100, 100, 110, 110), false)
+  assert.equal(ctx.isSubstantialDrag(100, 100, 140, 110), false)
+  assert.equal(ctx.isSubstantialDrag(100, 100, 130, 130), true)
+
+  const drawn = ctx.rectFromDragPoints(1100, 620, 420, 440, 1920, 1080)
+  sameObj(drawn, { x: 420, y: 440, width: 680, height: 180 })
+
+  const tinyDrawn = ctx.rectFromDragPoints(500, 500, 510, 505, 1920, 1080)
+  sameObj(tinyDrawn, { x: 500, y: 500, width: ctx.MIN_WIDTH, height: ctx.MIN_HEIGHT })
+}
+
+{
+  assert.equal(ctx.normalizeAppKey("  Herdr / Main  "), "herdrmain")
+  assert.equal(ctx.normalizeAppKey("google-chrome"), "google-chrome")
+
+  let profiles = {}
+  profiles = ctx.upsertProfile(profiles, "herdr", { mode: "box", x: 600, y: 300, width: 1100, height: 156 }, 1920, 1080)
+  profiles = ctx.upsertProfile(profiles, "google-chrome", { mode: "box", x: 300, y: 200, width: 900, height: 212 }, 1920, 1080)
+  sameObj(profiles.herdr, { mode: "box", x: 600, y: 300, width: 1100, height: 156 })
+  sameObj(profiles["google-chrome"], { mode: "box", x: 300, y: 200, width: 900, height: 212 })
+
+  const roundTrip = ctx.parseStateJson(JSON.stringify({
+    mode: "box",
+    x: 600,
+    y: 300,
+    width: 1100,
+    height: 156,
+    profiles,
+    previous: { mode: "band", x: 0, y: 400, width: 1920, height: 156 }
+  }), 1920, 1080)
+  sameObj(roundTrip.profiles.herdr, { mode: "box", x: 600, y: 300, width: 1100, height: 156 })
+  sameObj(roundTrip.previous, { mode: "band", x: 0, y: 400, width: 1920, height: 156 })
+}
+
+{
+  assert.equal(ctx.sanitizeAddress("0x5605b90af810"), "0x5605b90af810")
+  assert.equal(ctx.sanitizeAddress("0x123; os.execute('rm')"), "")
+  assert.equal(ctx.scaleScrollFactor(1.0, 0.25), 0.25)
+  assert.equal(ctx.scaleScrollFactor(0.2, 0.25), 0.05)
+  assert.equal(ctx.scaleScrollFactor(0.05, 0.1), 0.02)
+
+  const baseline = ctx.parseScrollBaseline(JSON.stringify({
+    mouse: 1.0,
+    touchpad: 0.4,
+    windows: {
+      "0x5605b90af810": { touchpad: 0.4, mouse: 1.0 },
+      "0x5605b90af999": { touchpad: 1.5, mouse: 1.0 },
+      "0x5605b90afabc": { touchpad: 0.2, mouse: 0.8 },
+      "bad;injection": { touchpad: 1.5, mouse: 1.0 }
+    }
+  }))
+  assert.equal(baseline.mouse, 1.0)
+  assert.equal(baseline.touchpad, 0.4)
+  assert.equal(Object.keys(baseline.windows).length, 2)
+  assert.equal(baseline.windows["0x5605b90af810"], undefined)
+  sameObj(baseline.windows["0x5605b90af999"], { touchpad: 1.5 })
+  sameObj(baseline.windows["0x5605b90afabc"], { touchpad: 0.2, mouse: 0.8 })
+
+  const applyLua = ctx.buildScrollApplyLua(baseline, 0.25)
+  assert.ok(applyLua.includes("scroll_factor = 0.25"))
+  assert.ok(applyLua.includes("touchpad = { scroll_factor = 0.1 }"))
+  assert.ok(applyLua.includes('prop = "scroll_touchpad", value = "0.375", window = "address:0x5605b90af999"'))
+  assert.ok(applyLua.includes('prop = "scroll_touchpad", value = "0.05", window = "address:0x5605b90afabc"'))
+  assert.ok(applyLua.includes('prop = "scroll_mouse", value = "0.2", window = "address:0x5605b90afabc"'))
+  assert.ok(!applyLua.includes("bad;injection"))
+
+  const restoreLua = ctx.buildScrollRestoreLua(baseline)
+  assert.ok(restoreLua.includes("scroll_factor = 1"))
+  assert.ok(restoreLua.includes("touchpad = { scroll_factor = 0.4 }"))
+  assert.ok(restoreLua.includes('prop = "scroll_touchpad", value = "1.5", window = "address:0x5605b90af999"'))
+  assert.ok(restoreLua.includes('prop = "scroll_touchpad", value = "0.2", window = "address:0x5605b90afabc"'))
+  assert.ok(restoreLua.includes('prop = "scroll_mouse", value = "0.8", window = "address:0x5605b90afabc"'))
+}
+
+{
+  assert.equal(ctx.glideStepPx(0.30, 28), 21)
+  assert.equal(ctx.glideStepPx(0.08, 28), 11)
+  assert.equal(ctx.glideStepPx(1.0, 28), 53)
+
+  const enableGlide = ctx.buildGlideEnableLua(18)
+  assert.ok(enableGlide.includes("scroll_event_delay = 18"))
+  assert.ok(enableGlide.includes('hl.bind("mouse_down"'))
+  assert.ok(enableGlide.includes("focuslens glide 1"))
+  assert.ok(enableGlide.includes("focuslens glide -1"))
+
+  const disableGlide = ctx.buildGlideDisableLua(300)
+  assert.ok(disableGlide.includes('hl.unbind("mouse_down")'))
+  assert.ok(disableGlide.includes('hl.unbind("mouse_up")'))
+  assert.ok(disableGlide.includes("scroll_event_delay = 300"))
+
+  assert.ok(ctx.buildPageTurnLua(1).includes('key = "Page_Down"'))
+  assert.ok(ctx.buildPageTurnLua(-1).includes('key = "Page_Up"'))
+
+  const stepMid = ctx.dampStep(100, 200, 0.016, 13.5)
+  assert.ok(stepMid > 115 && stepMid < 125)
+  assert.equal(ctx.dampStep(199.9, 200, 0.016, 13.5), 200)
+
+  const runtimeSetup = ctx.buildRuntimeSetupLua(true)
+  assert.ok(runtimeSetup.includes("_G._focuslens_user_configured"))
+  assert.ok(runtimeSetup.includes("^omarchy-focuslens-blur$"))
+  assert.ok(runtimeSetup.includes('hl.bind("SUPER + R"'))
+  assert.ok(runtimeSetup.includes("decoration.blur.proportional"))
+
+  const runtimeSetupNoBlur = ctx.buildRuntimeSetupLua(false)
+  assert.ok(!runtimeSetupNoBlur.includes("decoration = { blur"))
+  assert.ok(runtimeSetupNoBlur.includes("blur = false"))
+
+  const runtimeCleanup = ctx.buildRuntimeCleanupLua()
+  assert.ok(runtimeCleanup.includes('hl.unbind("SUPER + R")'))
+  assert.ok(runtimeCleanup.includes('hl.unbind("SUPER + CTRL + mouse_down")'))
+}
+
+console.log("test_model.mjs: all assertions passed")

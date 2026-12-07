@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.jakeelamb.focuslens",
+  "name": "FocusLens",
+  "version": "1.0.0",
+  "author": "Jake Lamb",
+  "license": "MIT",
+  "repository": "https://github.com/Jakeelamb/omarchy-focuslens",
+  "description": "Apple-style optical reading glass for Omarchy. Keep a resizable 5-line focus cutout razor-sharp inside any single pane while frosting and dimming the rest of the screen, with 120Hz smooth scroll gliding and per-app saved layouts.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "FocusLens",
+    "description": "Optical reading focus window with frosted backdrop blur, 120Hz scroll glide, and per-app layouts.",
+    "category": "Tools",
+    "aliases": [
+      "focuslens",
+      "focus",
+      "reading",
+      "spotlight",
+      "ruler",
+      "lens"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
