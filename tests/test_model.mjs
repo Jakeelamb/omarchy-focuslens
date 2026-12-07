@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import vm from "node:vm"
 
@@ -253,9 +255,9 @@ const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
   assert.equal(ctx.glideStepPx(1.0, 28), 53)
 
   const occupiedBinds = [
-    { modmask: 64, key: "R", submap: "" },
-    { modmask: 0, key: "mouse_down", submap: "other_submap" },
-    { modmask: 68, key: "mouse_up", submap: "" }
+    { modmask: 64, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "99", description: "User custom R" },
+    { modmask: 0, key: "mouse_down", submap: "other_submap", dispatcher: "exec", arg: "x", description: "" },
+    { modmask: 68, key: "mouse_up", submap: "", dispatcher: "exec", arg: "y", description: "User zoom" }
   ]
   assert.equal(ctx.isBindingOccupied(occupiedBinds, 64, "r"), true)
   assert.equal(ctx.isBindingOccupied(occupiedBinds, 65, "r"), false)
@@ -266,38 +268,85 @@ const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
   assert.ok(!freeOptIn.some((s) => s.combo === "SUPER + R"))
   assert.ok(!freeOptIn.some((s) => s.combo === "SUPER + CTRL + mouse_up"))
 
-  const bindLua = ctx.buildBindListLua(freeOptIn)
-  assert.ok(!bindLua.includes("hl.unbind"))
-  assert.ok(bindLua.includes('hl.bind("SUPER + SHIFT + R"'))
+  assert.equal(ctx.sanitizeCombo("SUPER + SHIFT + R"), "SUPER + SHIFT + R")
+  assert.equal(ctx.sanitizeCombo('SUPER + R"); os.execute("x'), "")
 
-  const unbindLua = ctx.buildUnbindListLua(["SUPER + SHIFT + R"])
-  assert.equal(unbindLua, 'hl.unbind("SUPER + SHIFT + R")')
+  const afterBind = [
+    { modmask: 64, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "405", description: "Toggle FocusLens" },
+    { modmask: 65, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "410", description: "Adjust FocusLens window" }
+  ]
+  const owned = ctx.captureOwnedTokens(ctx.OPT_IN_SHORTCUTS.slice(0, 2), afterBind)
+  assert.equal(owned.length, 2)
+  assert.equal(owned[0].arg, "405")
+  assert.equal(owned[1].arg, "410")
 
-  const snapFree = ctx.parseGlideSnapshot(JSON.stringify({ scrollEventDelay: 250, binds: occupiedBinds }))
-  assert.equal(snapFree.scrollEventDelay, 250)
-  const freeGlide = ctx.selectFreeBindings(ctx.GLIDE_SHORTCUTS, snapFree.binds)
-  assert.equal(freeGlide.length, 2)
+  const mutatedBinds = [
+    { modmask: 64, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "999", description: "Toggle FocusLens" },
+    { modmask: 65, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "410", description: "Adjust FocusLens window" }
+  ]
+  const stillOwned = ctx.filterStillOwnedTokens(owned, mutatedBinds)
+  assert.equal(stillOwned.length, 1)
+  assert.equal(stillOwned[0].combo, "SUPER + SHIFT + R")
 
-  const enableGlide = ctx.buildGlideEnableLua(freeGlide, 18)
-  assert.ok(enableGlide.includes("scroll_event_delay = 18"))
-  assert.ok(!enableGlide.includes("hl.unbind"))
-  assert.ok(enableGlide.includes('hl.bind("mouse_down"'))
-  assert.ok(enableGlide.includes("focuslens glide 1"))
-  assert.ok(enableGlide.includes("focuslens glide -1"))
+  const coexistingBinds = [
+    { modmask: 65, key: "R", submap: "", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "410", description: "Adjust FocusLens window" },
+    { modmask: 65, key: "R", submap: "", dispatcher: "exec", arg: "user-cmd", description: "User extra bind" }
+  ]
+  assert.equal(ctx.filterStillOwnedTokens(owned, coexistingBinds).length, 0)
 
-  const occupiedWheel = [{ modmask: 0, key: "mouse_down", submap: "" }]
-  const blockedGlide = ctx.selectFreeBindings(ctx.GLIDE_SHORTCUTS, occupiedWheel)
-  assert.equal(blockedGlide.length, 1)
-  assert.equal(ctx.buildGlideEnableLua(blockedGlide, 18), "")
+  const bindCmd = ctx.buildVerifiedBindCommand(ctx.GLIDE_SHORTCUTS, { requireAll: true, scrollDelayMs: 18 })
+  assert.equal(bindCmd[0], "bash")
+  assert.equal(bindCmd[5], "1")
+  assert.equal(bindCmd[6], "18")
 
-  const disableGlide = ctx.buildGlideDisableLua(["mouse_down", "mouse_up"], 250)
-  assert.ok(disableGlide.includes('hl.unbind("mouse_down")'))
-  assert.ok(disableGlide.includes('hl.unbind("mouse_up")'))
-  assert.ok(disableGlide.includes("scroll_event_delay = 250"))
+  const parsedBind = ctx.parseVerifiedBindResult(JSON.stringify({
+    ok: true,
+    occupied: false,
+    baseDelay: 250,
+    owned: [{ combo: "mouse_down", modmask: 0, key: "mouse_down", dispatcher: "HL.Dispatcher(exec_cmd)", arg: "501", description: "FocusLens glide down" }]
+  }))
+  assert.equal(parsedBind.ok, true)
+  assert.equal(parsedBind.baseDelay, 250)
+  assert.equal(parsedBind.owned.length, 1)
+  assert.equal(parsedBind.owned[0].arg, "501")
 
-  const disableNone = ctx.buildGlideDisableLua([], 250)
-  assert.ok(!disableNone.includes("hl.unbind"))
-  assert.ok(disableNone.includes("scroll_event_delay = 250"))
+  const unbindCmd = ctx.buildVerifiedUnbindCommand(owned, ctx.buildScrollDelayRestoreLua(250))
+  assert.equal(unbindCmd[0], "bash")
+  assert.ok(unbindCmd[4].includes("405"))
+  assert.ok(unbindCmd[5].includes("scroll_event_delay = 250"))
+  assert.equal(ctx.buildVerifiedUnbindCommand([], ""), null)
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "focuslens-test-"))
+  try {
+    const evalLog = path.join(tmpDir, "eval.log")
+    const fakeHyprctl = path.join(tmpDir, "hyprctl")
+    fs.writeFileSync(fakeHyprctl, `#!/bin/bash
+if [[ $1 == "binds" ]]; then
+  cat <<'JSON'
+[
+  {"modmask":64,"key":"R","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"999","description":"Toggle FocusLens"},
+  {"modmask":65,"key":"R","submap":"","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"410","description":"Adjust FocusLens window"}
+]
+JSON
+  exit 0
+fi
+if [[ $1 == "eval" ]]; then
+  printf '%s\n' "$2" >> "${evalLog}"
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 })
+    execFileSync(unbindCmd[0], unbindCmd.slice(1), {
+      env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH}` },
+      stdio: "pipe"
+    })
+    const logged = fs.readFileSync(evalLog, "utf8").trim()
+    assert.ok(!logged.includes('hl.unbind("SUPER + R")'))
+    assert.ok(logged.includes('hl.unbind("SUPER + SHIFT + R")'))
+    assert.ok(logged.includes("scroll_event_delay = 250"))
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 
   assert.ok(ctx.buildPageTurnLua(1).includes('key = "Page_Down"'))
   assert.ok(ctx.buildPageTurnLua(-1).includes('key = "Page_Up"'))

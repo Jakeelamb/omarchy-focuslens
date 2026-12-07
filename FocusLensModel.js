@@ -484,15 +484,20 @@ var GLIDE_SHORTCUTS = [
 ]
 
 function isBindingOccupied(existingBinds, modmask, key) {
-  if (!Array.isArray(existingBinds)) return true
+  return findMatchingBindings(existingBinds, modmask, key).length > 0
+}
+
+function findMatchingBindings(existingBinds, modmask, key) {
+  var matches = []
+  if (!Array.isArray(existingBinds)) return matches
   var targetKey = String(key || "").toLowerCase()
   for (var i = 0; i < existingBinds.length; i++) {
     var b = existingBinds[i]
     if (!b || (b.submap && String(b.submap) !== "")) continue
     if (Number(b.modmask) === Number(modmask) && String(b.key || "").toLowerCase() === targetKey)
-      return true
+      matches.push(b)
   }
-  return false
+  return matches
 }
 
 function selectFreeBindings(candidates, existingBinds) {
@@ -504,6 +509,205 @@ function selectFreeBindings(candidates, existingBinds) {
       free.push(c)
   }
   return free
+}
+
+function sanitizeCombo(raw) {
+  var text = String(raw || "").trim()
+  return /^[A-Za-z0-9_+ ]{1,64}$/.test(text) ? text : ""
+}
+
+function captureOwnedTokens(specs, afterBinds) {
+  var owned = []
+  if (!Array.isArray(specs) || !Array.isArray(afterBinds)) return owned
+  for (var i = 0; i < specs.length; i++) {
+    var spec = specs[i]
+    var combo = sanitizeCombo(spec && spec.combo)
+    if (!combo) continue
+    var matches = findMatchingBindings(afterBinds, spec.modmask, spec.key)
+    if (matches.length !== 1) continue
+    var live = matches[0]
+    if (String(live.description || "") !== String(spec.desc || "")) continue
+    owned.push({
+      combo: combo,
+      modmask: Number(spec.modmask),
+      key: String(spec.key || "").toLowerCase(),
+      dispatcher: String(live.dispatcher || ""),
+      arg: String(live.arg || ""),
+      description: String(live.description || "")
+    })
+  }
+  return owned
+}
+
+function filterStillOwnedTokens(ownedTokens, currentBinds) {
+  var verified = []
+  if (!Array.isArray(ownedTokens) || !Array.isArray(currentBinds)) return verified
+  for (var i = 0; i < ownedTokens.length; i++) {
+    var token = ownedTokens[i]
+    var combo = sanitizeCombo(token && token.combo)
+    if (!combo) continue
+    var matches = findMatchingBindings(currentBinds, token.modmask, token.key)
+    if (matches.length !== 1) continue
+    var live = matches[0]
+    if (String(live.dispatcher || "") === String(token.dispatcher || "")
+      && String(live.arg || "") === String(token.arg || "")
+      && String(live.description || "") === String(token.description || "")) {
+      verified.push(token)
+    }
+  }
+  return verified
+}
+
+function buildVerifiedUnbindCommand(ownedTokens, extraRestoreLua) {
+  var tokens = []
+  if (Array.isArray(ownedTokens)) {
+    for (var i = 0; i < ownedTokens.length; i++) {
+      var t = ownedTokens[i]
+      var combo = sanitizeCombo(t && t.combo)
+      if (!combo) continue
+      tokens.push({
+        combo: combo,
+        modmask: Number(t.modmask),
+        key: String(t.key || "").toLowerCase(),
+        dispatcher: String(t.dispatcher || ""),
+        arg: String(t.arg || ""),
+        description: String(t.description || "")
+      })
+    }
+  }
+  var extra = String(extraRestoreLua || "").trim()
+  if (tokens.length === 0 && !extra) return null
+  var script = [
+    'tokens="$1"',
+    'extra="$2"',
+    'lua_code=""',
+    'if [[ -n $tokens && $tokens != "[]" ]]; then',
+    '  binds=$(hyprctl binds -j 2>/dev/null || echo "[]")',
+    '  lua_code=$(jq -nr --argjson owned "$tokens" --argjson live "${binds:-[]}" \'',
+    '    [ $owned[] as $t',
+    '      | [ $live[] | select(((.submap // "") == "") and (.modmask == $t.modmask) and ((.key // "" | ascii_downcase) == $t.key)) ] as $m',
+    '      | select(($m | length) == 1',
+    '        and (($m[0].dispatcher // "") == $t.dispatcher)',
+    '        and (($m[0].arg // "" | tostring) == $t.arg)',
+    '        and (($m[0].description // "") == $t.description))',
+    '      | "hl.unbind(\\"" + $t.combo + "\\")"',
+    '    ] | join("; ")',
+    '  \' 2>/dev/null || true)',
+    'fi',
+    'if [[ -n $extra ]]; then',
+    '  if [[ -n $lua_code ]]; then lua_code="$lua_code; $extra"; else lua_code="$extra"; fi',
+    'fi',
+    'if [[ -n $lua_code ]]; then hyprctl eval "$lua_code" >/dev/null 2>&1 || true; fi'
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-cleanup", JSON.stringify(tokens), extra]
+}
+
+function buildVerifiedBindCommand(specs, options) {
+  var opts = options && typeof options === "object" ? options : {}
+  var requireAll = opts.requireAll === true
+  var scrollDelayMs = opts.scrollDelayMs !== undefined
+    ? Math.round(clamp(finiteNumber(opts.scrollDelayMs, 18), 8, 100))
+    : 0
+  var cleanSpecs = []
+  if (Array.isArray(specs)) {
+    for (var i = 0; i < specs.length; i++) {
+      var s = specs[i]
+      var combo = sanitizeCombo(s && s.combo)
+      if (!combo) continue
+      cleanSpecs.push({
+        combo: combo,
+        modmask: Number(s.modmask),
+        key: String(s.key || "").toLowerCase(),
+        cmd: String(s.cmd || ""),
+        desc: String(s.desc || "")
+      })
+    }
+  }
+  if (cleanSpecs.length === 0) return null
+  var script = [
+    'specs="$1"',
+    'req_all="$2"',
+    'new_delay="$3"',
+    'before=$(hyprctl binds -j 2>/dev/null || echo "[]")',
+    'free=$(jq -cn --argjson specs "$specs" --argjson live "${before:-[]}" \'',
+    '  [ $specs[] as $s',
+    '    | select(([ $live[] | select(((.submap // "") == "") and (.modmask == $s.modmask) and ((.key // "" | ascii_downcase) == $s.key)) ] | length) == 0)',
+    '    | $s ]',
+    '\' 2>/dev/null || echo "[]")',
+    'want_n=$(jq -r "length" <<<"$specs")',
+    'free_n=$(jq -r "length" <<<"$free")',
+    'if [[ $free_n -eq 0 ]] || { [[ $req_all == "1" ]] && [[ $free_n -lt $want_n ]]; }; then',
+    '  jq -cn --argjson occupied true \'{ok: false, occupied: $occupied, owned: []}\'',
+    '  exit 0',
+    'fi',
+    'base_delay=""',
+    'lua_code=$(jq -r \'[ .[] | "hl.bind(\\"" + .combo + "\\", hl.dsp.exec_cmd(\\"" + .cmd + "\\"), { description = \\"" + .desc + "\\" })" ] | join("; ")\' <<<"$free")',
+    'if [[ $new_delay -gt 0 ]]; then',
+    '  base_delay=$(hyprctl getoption binds:scroll_event_delay -j 2>/dev/null | jq -r ".int // 300")',
+    '  lua_code="hl.config({ binds = { scroll_event_delay = $new_delay } }); $lua_code"',
+    'fi',
+    'if ! hyprctl eval "$lua_code" >/dev/null 2>&1; then',
+    '  jq -cn \'{ok: false, occupied: false, owned: []}\'',
+    '  exit 1',
+    'fi',
+    'after=$(hyprctl binds -j 2>/dev/null || echo "[]")',
+    'jq -cn --argjson specs "$free" --argjson live "${after:-[]}" --arg bd "$base_delay" \'',
+    '  {',
+    '    ok: true,',
+    '    occupied: false,',
+    '    baseDelay: (if $bd == "" then null else ($bd | tonumber? // 300) end),',
+    '    owned: [',
+    '      $specs[] as $s',
+    '      | [ $live[] | select(((.submap // "") == "") and (.modmask == $s.modmask) and ((.key // "" | ascii_downcase) == $s.key)) ] as $m',
+    '      | select(($m | length) == 1 and (($m[0].description // "") == $s.desc))',
+    '      | {',
+    '          combo: $s.combo,',
+    '          modmask: $s.modmask,',
+    '          key: $s.key,',
+    '          dispatcher: ($m[0].dispatcher // ""),',
+    '          arg: ($m[0].arg // "" | tostring),',
+    '          description: ($m[0].description // "")',
+    '        }',
+    '    ]',
+    '  }',
+    '\''
+  ].join("\n")
+  return ["bash", "-c", script, "focuslens-bind", JSON.stringify(cleanSpecs), requireAll ? "1" : "0", String(scrollDelayMs)]
+}
+
+function parseVerifiedBindResult(text) {
+  if (!text || typeof text !== "string" || text.length > 65536) return null
+  try {
+    var parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object") return null
+    var owned = []
+    if (Array.isArray(parsed.owned)) {
+      for (var i = 0; i < parsed.owned.length; i++) {
+        var t = parsed.owned[i]
+        var combo = sanitizeCombo(t && t.combo)
+        if (!combo) continue
+        owned.push({
+          combo: combo,
+          modmask: Number(t.modmask),
+          key: String(t.key || "").toLowerCase(),
+          dispatcher: String(t.dispatcher || ""),
+          arg: String(t.arg || ""),
+          description: String(t.description || "")
+        })
+      }
+    }
+    var baseDelay = parsed.baseDelay === null || parsed.baseDelay === undefined
+      ? null
+      : Math.round(clamp(finiteNumber(parsed.baseDelay, 300), 10, 1000))
+    return {
+      ok: parsed.ok === true,
+      occupied: parsed.occupied === true,
+      baseDelay: baseDelay,
+      owned: owned
+    }
+  } catch (e) {
+    return null
+  }
 }
 
 function glideStepPx(speed, lineHeight) {
@@ -520,38 +724,10 @@ function buildLayerRulesLua(blurEnabled) {
   ].join("; ")
 }
 
-function buildBindListLua(specs) {
-  if (!Array.isArray(specs) || specs.length === 0) return ""
-  var parts = []
-  for (var i = 0; i < specs.length; i++) {
-    var spec = specs[i]
-    parts.push('hl.bind("' + spec.combo + '", hl.dsp.exec_cmd("' + spec.cmd + '"), { description = "' + spec.desc + '" })')
-  }
-  return parts.join("; ")
-}
-
-function buildUnbindListLua(combos) {
-  if (!Array.isArray(combos) || combos.length === 0) return ""
-  var parts = []
-  for (var i = 0; i < combos.length; i++) {
-    parts.push('hl.unbind("' + combos[i] + '")')
-  }
-  return parts.join("; ")
-}
-
-function parseGlideSnapshot(text) {
-  if (!text || typeof text !== "string" || text.length > 262144) return null
-  try {
-    var parsed = JSON.parse(text)
-    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.binds)) return null
-    var delay = Math.round(clamp(finiteNumber(parsed.scrollEventDelay, 300), 10, 1000))
-    return {
-      scrollEventDelay: delay,
-      binds: parsed.binds
-    }
-  } catch (e) {
-    return null
-  }
+function buildScrollDelayRestoreLua(baseDelayMs) {
+  if (baseDelayMs === null || baseDelayMs === undefined || !isFinite(Number(baseDelayMs))) return ""
+  var delay = Math.round(clamp(finiteNumber(baseDelayMs, 300), 10, 1000))
+  return "hl.config({ binds = { scroll_event_delay = " + delay + " } })"
 }
 
 function parseBlurBaseline(text) {
@@ -585,26 +761,6 @@ function buildBlurRestoreLua(baseline) {
   if (baseline.hasProportional && !baseline.proportional) parts.push("proportional = false")
   if (parts.length === 0) return ""
   return "hl.config({ decoration = { blur = { " + parts.join(", ") + " } } })"
-}
-
-function buildGlideEnableLua(freeGlideSpecs, delayMs) {
-  if (!Array.isArray(freeGlideSpecs) || freeGlideSpecs.length !== 2) return ""
-  var delay = Math.round(clamp(finiteNumber(delayMs, 18), 8, 100))
-  return [
-    "hl.config({ binds = { scroll_event_delay = " + delay + " } })",
-    buildBindListLua(freeGlideSpecs)
-  ].join("; ")
-}
-
-function buildGlideDisableLua(ownedCombos, baseDelayMs) {
-  var parts = []
-  var unbindPart = buildUnbindListLua(ownedCombos)
-  if (unbindPart) parts.push(unbindPart)
-  if (isFinite(Number(baseDelayMs))) {
-    var delay = Math.round(clamp(finiteNumber(baseDelayMs, 300), 10, 1000))
-    parts.push("hl.config({ binds = { scroll_event_delay = " + delay + " } })")
-  }
-  return parts.join("; ")
 }
 
 function buildPageTurnLua(direction) {

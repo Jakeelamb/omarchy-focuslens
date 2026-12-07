@@ -32,11 +32,25 @@ Item {
   property var profiles: ({})
   property var previousLayout: null
   property string activeAppKey: ""
+
   property var scrollBaseline: null
   property var blurBaseline: null
-  property var ownedShortcutCombos: []
-  property var ownedGlideCombos: []
+  property var ownedShortcutTokens: []
+  property var ownedGlideTokens: []
   property var baseScrollEventDelay: null
+
+  property var hyprOpQueue: []
+  property var currentHyprOp: null
+  property string hyprOpOutput: ""
+  property bool hyprOpExited: false
+  property bool hyprOpStreamDone: false
+  property int hyprOpExitCode: 0
+  property int hyprOpGeneration: 0
+  property bool shortcutBindInFlight: false
+  property bool glideBindInFlight: false
+  property bool scrollCaptureInFlight: false
+  property bool blurCaptureInFlight: false
+
   property real paneTop: 0
   property real paneBottom: 1080
   property int edgePushDir: 0
@@ -180,6 +194,56 @@ Item {
     apertureHeight = clamped.height
   }
 
+  function enqueueHyprOp(command, onComplete) {
+    if (!command || command.length === 0) return
+    var nextQueue = hyprOpQueue.slice()
+    nextQueue.push({
+      command: command,
+      onComplete: onComplete || null,
+      generation: hyprOpGeneration
+    })
+    hyprOpQueue = nextQueue
+    drainHyprQueue()
+  }
+
+  function drainHyprQueue() {
+    if (hyprOpProcess.running || currentHyprOp !== null || hyprOpQueue.length === 0) return
+    var nextQueue = hyprOpQueue.slice()
+    var op = nextQueue.shift()
+    hyprOpQueue = nextQueue
+    currentHyprOp = op
+    hyprOpOutput = ""
+    hyprOpExited = false
+    hyprOpStreamDone = false
+    hyprOpExitCode = 0
+    hyprOpProcess.command = op.command
+    hyprOpProcess.running = true
+  }
+
+  function finishCurrentHyprOp() {
+    if (!hyprOpExited || !hyprOpStreamDone || currentHyprOp === null) return
+    var op = currentHyprOp
+    var out = hyprOpOutput
+    var code = hyprOpExitCode
+    currentHyprOp = null
+    hyprOpOutput = ""
+    hyprOpExited = false
+    hyprOpStreamDone = false
+    if (op && typeof op.onComplete === "function") {
+      op.onComplete(code, out, op.generation !== root.hyprOpGeneration)
+    }
+    drainHyprQueue()
+  }
+
+  function enqueueHyprEval(luaCode) {
+    if (!luaCode) return
+    enqueueHyprOp(["hyprctl", "eval", luaCode], null)
+  }
+
+  function applyLayerRules() {
+    enqueueHyprEval(Model.buildLayerRulesLua(blurEnabled))
+  }
+
   function setActive(next) {
     var want = !!next
     if (want === active) return
@@ -289,126 +353,152 @@ Item {
     scheduleSave()
   }
 
-  function runHyprEval(luaCode) {
-    if (!luaCode) return
-    Quickshell.execDetached(["hyprctl", "eval", luaCode])
-  }
-
-  function applyLayerRules() {
-    runHyprEval(Model.buildLayerRulesLua(blurEnabled))
-  }
-
   function syncOptInShortcuts() {
     if (shortcutsEnabled) {
-      if (ownedShortcutCombos.length === 0 && !shortcutsCaptureProcess.running) {
-        shortcutsCaptureProcess.running = true
-      }
+      if (ownedShortcutTokens.length > 0 || shortcutBindInFlight) return
+      var bindCmd = Model.buildVerifiedBindCommand(Model.OPT_IN_SHORTCUTS, { requireAll: false })
+      if (!bindCmd) return
+      shortcutBindInFlight = true
+      enqueueHyprOp(bindCmd, function(exitCode, stdout, stale) {
+        root.shortcutBindInFlight = false
+        if (stale || exitCode !== 0) return
+        var res = Model.parseVerifiedBindResult(stdout)
+        if (!res || !res.ok || res.owned.length === 0) return
+        if (root.shortcutsEnabled) {
+          root.ownedShortcutTokens = res.owned
+        } else {
+          var undoCmd = Model.buildVerifiedUnbindCommand(res.owned, "")
+          if (undoCmd) root.enqueueHyprOp(undoCmd, null)
+        }
+      })
       return
     }
-    if (ownedShortcutCombos.length > 0) {
-      var unbindCode = Model.buildUnbindListLua(ownedShortcutCombos)
-      ownedShortcutCombos = []
-      runHyprEval(unbindCode)
+    if (ownedShortcutTokens.length > 0) {
+      var tokens = ownedShortcutTokens.slice()
+      ownedShortcutTokens = []
+      var unbindCmd = Model.buildVerifiedUnbindCommand(tokens, "")
+      if (unbindCmd) enqueueHyprOp(unbindCmd, null)
     }
-  }
-
-  function applyCapturedShortcutsBinds(raw) {
-    if (!shortcutsEnabled || ownedShortcutCombos.length > 0) return
-    var trimmed = String(raw || "").trim()
-    if (!trimmed) return
-    try {
-      var parsed = JSON.parse(trimmed)
-      var freeSpecs = Model.selectFreeBindings(Model.OPT_IN_SHORTCUTS, parsed)
-      if (freeSpecs.length === 0) return
-      var combos = []
-      for (var i = 0; i < freeSpecs.length; i++) combos.push(freeSpecs[i].combo)
-      ownedShortcutCombos = combos
-      runHyprEval(Model.buildBindListLua(freeSpecs))
-    } catch (e) {}
   }
 
   function syncBlurSettings() {
     if (active && blurEnabled) {
       if (blurBaseline) {
-        runHyprEval(Model.buildBlurEnableLua(blurBaseline))
-      } else if (!blurCaptureProcess.running) {
-        blurCaptureProcess.running = true
+        enqueueHyprEval(Model.buildBlurEnableLua(blurBaseline))
+      } else if (!blurCaptureInFlight) {
+        blurCaptureInFlight = true
+        enqueueHyprOp([
+          "bash",
+          "-c",
+          "en=$(hyprctl getoption decoration:blur:enabled -j 2>/dev/null | jq -r '.bool // false'); "
+            + "pr_raw=$(hyprctl getoption decoration:blur:proportional -j 2>/dev/null || true); "
+            + "has_pr=$(jq -r 'if has(\"bool\") then true else false end' <<<\"$pr_raw\" 2>/dev/null || echo false); "
+            + "pr=$(jq -r '.bool // false' <<<\"$pr_raw\" 2>/dev/null || echo false); "
+            + "jq -cn --argjson en \"${en:-false}\" --argjson pr \"${pr:-false}\" --argjson hp \"${has_pr:-false}\" "
+            + "'{enabled: $en, proportional: $pr, hasProportional: $hp}'"
+        ], function(exitCode, stdout, stale) {
+          root.blurCaptureInFlight = false
+          if (stale || exitCode !== 0) return
+          var parsed = Model.parseBlurBaseline(stdout)
+          if (!parsed || !root.active || !root.blurEnabled) return
+          root.blurBaseline = parsed
+          root.enqueueHyprEval(Model.buildBlurEnableLua(parsed))
+        })
       }
       return
     }
     if (blurBaseline) {
       var restoreCode = Model.buildBlurRestoreLua(blurBaseline)
       blurBaseline = null
-      runHyprEval(restoreCode)
-    }
-  }
-
-  function applyCapturedBlurBaseline(raw) {
-    var parsed = Model.parseBlurBaseline(raw)
-    if (!parsed) return
-    if (active && blurEnabled) {
-      blurBaseline = parsed
-      runHyprEval(Model.buildBlurEnableLua(blurBaseline))
+      enqueueHyprEval(restoreCode)
     }
   }
 
   function releaseGlideBindings() {
-    if (ownedGlideCombos.length === 0 && baseScrollEventDelay === null) return
-    var disableCode = Model.buildGlideDisableLua(ownedGlideCombos, baseScrollEventDelay)
-    ownedGlideCombos = []
+    if (ownedGlideTokens.length === 0 && baseScrollEventDelay === null) return
+    var tokens = ownedGlideTokens.slice()
+    var delay = baseScrollEventDelay
+    ownedGlideTokens = []
     baseScrollEventDelay = null
-    runHyprEval(disableCode)
+    var disableCmd = Model.buildVerifiedUnbindCommand(tokens, Model.buildScrollDelayRestoreLua(delay))
+    if (disableCmd) enqueueHyprOp(disableCmd, null)
   }
 
   function releaseSlowScrollBaseline() {
     if (!scrollBaseline) return
     var restoreCode = Model.buildScrollRestoreLua(scrollBaseline)
     scrollBaseline = null
-    runHyprEval(restoreCode)
+    enqueueHyprEval(restoreCode)
+  }
+
+  function enqueueSlowScrollCapture() {
+    if (scrollCaptureInFlight) return
+    scrollCaptureInFlight = true
+    enqueueHyprOp([
+      "bash",
+      "-c",
+      "m=$(hyprctl getoption input:scroll_factor -j 2>/dev/null | jq -r '.float // 1'); "
+        + "t=$(hyprctl getoption input:touchpad:scroll_factor -j 2>/dev/null | jq -r '.float // 0.4'); "
+        + "wins='{}'; "
+        + "while IFS= read -r addr; do "
+        + "  [[ -n $addr ]] || continue; "
+        + "  wt=$(hyprctl getprop \"address:$addr\" scroll_touchpad 2>/dev/null | tr -d '[:space:]'); "
+        + "  wm=$(hyprctl getprop \"address:$addr\" scroll_mouse 2>/dev/null | tr -d '[:space:]'); "
+        + "  wins=$(jq -cn --argjson w \"$wins\" --arg a \"$addr\" --arg wt \"$wt\" --arg wm \"$wm\" "
+        + "    '$w + {($a): {touchpad: ($wt | tonumber? // null), mouse: ($wm | tonumber? // null)}}'); "
+        + "done < <(hyprctl clients -j 2>/dev/null | jq -r '.[].address // empty'); "
+        + "jq -cn --arg m \"$m\" --arg t \"$t\" --argjson w \"$wins\" "
+        + "  '{mouse: ($m | tonumber? // 1), touchpad: ($t | tonumber? // 0.4), windows: $w}'"
+    ], function(exitCode, stdout, stale) {
+      root.scrollCaptureInFlight = false
+      if (stale || exitCode !== 0) return
+      var parsed = Model.parseScrollBaseline(stdout)
+      if (!parsed) return
+      if (root.active && root.slowScrollEnabled && (root.scrollMode === "slow" || root.ownedGlideTokens.length === 0)) {
+        root.scrollBaseline = parsed
+        root.enqueueHyprEval(Model.buildScrollApplyLua(parsed, root.scrollSpeed))
+      }
+    })
   }
 
   function syncSlowScroll() {
     if (active && slowScrollEnabled) {
       if (scrollMode === "glide") {
         releaseSlowScrollBaseline()
-        if (ownedGlideCombos.length === 0 && !glideCaptureProcess.running) {
-          glideCaptureProcess.running = true
-        }
+        if (ownedGlideTokens.length > 0 || glideBindInFlight) return
+        var glideCmd = Model.buildVerifiedBindCommand(Model.GLIDE_SHORTCUTS, { requireAll: true, scrollDelayMs: 18 })
+        if (!glideCmd) return
+        glideBindInFlight = true
+        enqueueHyprOp(glideCmd, function(exitCode, stdout, stale) {
+          root.glideBindInFlight = false
+          if (stale || exitCode !== 0) return
+          var res = Model.parseVerifiedBindResult(stdout)
+          if (!res) return
+          if (!res.ok) {
+            if (res.occupied && root.active && root.slowScrollEnabled && !root.scrollBaseline)
+              root.enqueueSlowScrollCapture()
+            return
+          }
+          if (root.active && root.slowScrollEnabled && root.scrollMode === "glide") {
+            root.ownedGlideTokens = res.owned
+            root.baseScrollEventDelay = res.baseDelay
+          } else {
+            var undoCmd = Model.buildVerifiedUnbindCommand(res.owned, Model.buildScrollDelayRestoreLua(res.baseDelay))
+            if (undoCmd) root.enqueueHyprOp(undoCmd, null)
+          }
+        })
       } else {
         releaseGlideBindings()
         if (scrollBaseline) {
-          runHyprEval(Model.buildScrollApplyLua(scrollBaseline, scrollSpeed))
-        } else if (!scrollCaptureProcess.running) {
-          scrollCaptureProcess.running = true
+          enqueueHyprEval(Model.buildScrollApplyLua(scrollBaseline, scrollSpeed))
+        } else {
+          enqueueSlowScrollCapture()
         }
       }
       return
     }
     releaseGlideBindings()
     releaseSlowScrollBaseline()
-  }
-
-  function applyCapturedGlideSnapshot(raw) {
-    var snapshot = Model.parseGlideSnapshot(raw)
-    if (!snapshot || !active || !slowScrollEnabled || scrollMode !== "glide") return
-    if (ownedGlideCombos.length > 0) return
-    var freeGlide = Model.selectFreeBindings(Model.GLIDE_SHORTCUTS, snapshot.binds)
-    if (freeGlide.length !== 2) {
-      if (!scrollCaptureProcess.running && !scrollBaseline) scrollCaptureProcess.running = true
-      return
-    }
-    baseScrollEventDelay = snapshot.scrollEventDelay
-    ownedGlideCombos = [freeGlide[0].combo, freeGlide[1].combo]
-    runHyprEval(Model.buildGlideEnableLua(freeGlide, 18))
-  }
-
-  function applyCapturedScrollBaseline(raw) {
-    var parsed = Model.parseScrollBaseline(raw)
-    if (!parsed) return
-    if (active && slowScrollEnabled && (scrollMode === "slow" || ownedGlideCombos.length === 0)) {
-      scrollBaseline = parsed
-      runHyprEval(Model.buildScrollApplyLua(scrollBaseline, scrollSpeed))
-    }
   }
 
   function glideByDirection(direction) {
@@ -435,7 +525,7 @@ Item {
       if (edgePushCount >= 3 && now - lastPageTurnMs >= 450) {
         edgePushCount = 0
         lastPageTurnMs = now
-        runHyprEval(Model.buildPageTurnLua(1))
+        enqueueHyprEval(Model.buildPageTurnLua(1))
         apertureY = Math.round(Model.clamp(topBound + Math.min(20, lineHeight), topBound, maxY))
         scheduleSave()
         return "page_down"
@@ -453,7 +543,7 @@ Item {
       if (edgePushCount >= 3 && now - lastPageTurnMs >= 450) {
         edgePushCount = 0
         lastPageTurnMs = now
-        runHyprEval(Model.buildPageTurnLua(-1))
+        enqueueHyprEval(Model.buildPageTurnLua(-1))
         apertureY = Math.round(Model.clamp(maxY - Math.min(20, lineHeight), topBound, maxY))
         scheduleSave()
         return "page_up"
@@ -583,7 +673,8 @@ Item {
       showGrip: showGrip,
       followCursor: followCursor,
       shortcutsEnabled: shortcutsEnabled,
-      ownedShortcuts: ownedShortcutCombos.length,
+      ownedShortcuts: ownedShortcutTokens.length,
+      ownedGlide: ownedGlideTokens.length,
       scrollMode: scrollMode,
       slowScrollEnabled: slowScrollEnabled,
       scrollSpeed: scrollSpeed
@@ -591,18 +682,26 @@ Item {
   }
 
   Component.onDestruction: {
-    releaseGlideBindings()
-    releaseSlowScrollBaseline()
+    var allOwned = ownedShortcutTokens.concat(ownedGlideTokens)
+    var restoreParts = []
+    var delayLua = Model.buildScrollDelayRestoreLua(baseScrollEventDelay)
+    if (delayLua) restoreParts.push(delayLua)
+    if (scrollBaseline) {
+      var scrollLua = Model.buildScrollRestoreLua(scrollBaseline)
+      if (scrollLua) restoreParts.push(scrollLua)
+    }
     if (blurBaseline) {
-      var blurRestore = Model.buildBlurRestoreLua(blurBaseline)
-      blurBaseline = null
-      runHyprEval(blurRestore)
+      var blurLua = Model.buildBlurRestoreLua(blurBaseline)
+      if (blurLua) restoreParts.push(blurLua)
     }
-    if (ownedShortcutCombos.length > 0) {
-      var unbindOwned = Model.buildUnbindListLua(ownedShortcutCombos)
-      ownedShortcutCombos = []
-      runHyprEval(unbindOwned)
-    }
+    ownedShortcutTokens = []
+    ownedGlideTokens = []
+    baseScrollEventDelay = null
+    scrollBaseline = null
+    blurBaseline = null
+    hyprOpQueue = []
+    var cleanupCmd = Model.buildVerifiedUnbindCommand(allOwned, restoreParts.join("; "))
+    if (cleanupCmd) Quickshell.execDetached(cleanupCmd)
   }
 
   Component.onCompleted: {
@@ -626,8 +725,14 @@ Item {
     target: Hyprland
     function onRawEvent(event) {
       if (!event || event.name !== "configreloaded") return
-      root.ownedShortcutCombos = []
-      root.ownedGlideCombos = []
+      root.hyprOpGeneration += 1
+      root.hyprOpQueue = []
+      root.shortcutBindInFlight = false
+      root.glideBindInFlight = false
+      root.scrollCaptureInFlight = false
+      root.blurCaptureInFlight = false
+      root.ownedShortcutTokens = []
+      root.ownedGlideTokens = []
       root.baseScrollEventDelay = null
       root.scrollBaseline = null
       root.blurBaseline = null
@@ -670,6 +775,23 @@ Item {
   }
 
   Process {
+    id: hyprOpProcess
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.hyprOpOutput = text
+        root.hyprOpStreamDone = true
+        root.finishCurrentHyprOp()
+      }
+    }
+    onExited: function(exitCode) {
+      root.hyprOpExitCode = exitCode
+      root.hyprOpExited = true
+      root.finishCurrentHyprOp()
+    }
+  }
+
+  Process {
     id: activateProcess
     command: ["hyprctl", "activewindow", "-j"]
     stdout: StdioCollector {
@@ -693,72 +815,6 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyCursorOutput(text)
-    }
-  }
-
-  Process {
-    id: shortcutsCaptureProcess
-    command: ["hyprctl", "binds", "-j"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyCapturedShortcutsBinds(text)
-    }
-  }
-
-  Process {
-    id: blurCaptureProcess
-    command: [
-      "bash",
-      "-c",
-      "en=$(hyprctl getoption decoration:blur:enabled -j 2>/dev/null | jq -r '.bool // false'); "
-        + "pr_raw=$(hyprctl getoption decoration:blur:proportional -j 2>/dev/null || true); "
-        + "has_pr=$(jq -r 'if has(\"bool\") then true else false end' <<<\"$pr_raw\" 2>/dev/null || echo false); "
-        + "pr=$(jq -r '.bool // false' <<<\"$pr_raw\" 2>/dev/null || echo false); "
-        + "jq -cn --argjson en \"${en:-false}\" --argjson pr \"${pr:-false}\" --argjson hp \"${has_pr:-false}\" "
-        + "'{enabled: $en, proportional: $pr, hasProportional: $hp}'"
-    ]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyCapturedBlurBaseline(text)
-    }
-  }
-
-  Process {
-    id: glideCaptureProcess
-    command: [
-      "bash",
-      "-c",
-      "d=$(hyprctl getoption binds:scroll_event_delay -j 2>/dev/null | jq -r '.int // 300'); "
-        + "b=$(hyprctl binds -j 2>/dev/null || echo '[]'); "
-        + "jq -cn --arg d \"$d\" --argjson b \"${b:-[]}\" '{scrollEventDelay: ($d | tonumber? // 300), binds: $b}'"
-    ]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyCapturedGlideSnapshot(text)
-    }
-  }
-
-  Process {
-    id: scrollCaptureProcess
-    command: [
-      "bash",
-      "-c",
-      "m=$(hyprctl getoption input:scroll_factor -j 2>/dev/null | jq -r '.float // 1'); "
-        + "t=$(hyprctl getoption input:touchpad:scroll_factor -j 2>/dev/null | jq -r '.float // 0.4'); "
-        + "wins='{}'; "
-        + "while IFS= read -r addr; do "
-        + "  [[ -n $addr ]] || continue; "
-        + "  wt=$(hyprctl getprop \"address:$addr\" scroll_touchpad 2>/dev/null | tr -d '[:space:]'); "
-        + "  wm=$(hyprctl getprop \"address:$addr\" scroll_mouse 2>/dev/null | tr -d '[:space:]'); "
-        + "  wins=$(jq -cn --argjson w \"$wins\" --arg a \"$addr\" --arg wt \"$wt\" --arg wm \"$wm\" "
-        + "    '$w + {($a): {touchpad: ($wt | tonumber? // null), mouse: ($wm | tonumber? // null)}}'); "
-        + "done < <(hyprctl clients -j 2>/dev/null | jq -r '.[].address // empty'); "
-        + "jq -cn --arg m \"$m\" --arg t \"$t\" --argjson w \"$wins\" "
-        + "  '{mouse: ($m | tonumber? // 1), touchpad: ($t | tonumber? // 0.4), windows: $w}'"
-    ]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyCapturedScrollBaseline(text)
     }
   }
 
