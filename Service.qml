@@ -24,6 +24,7 @@ Item {
   property bool blurEnabled: true
   property bool showGrip: true
   property bool followCursor: false
+  property bool shortcutsEnabled: false
   property string scrollMode: "glide"
   property bool slowScrollEnabled: true
   property real scrollSpeed: 0.30
@@ -32,8 +33,10 @@ Item {
   property var previousLayout: null
   property string activeAppKey: ""
   property var scrollBaseline: null
-  property bool glideBound: false
-  property int baseScrollEventDelay: 300
+  property var blurBaseline: null
+  property var ownedShortcutCombos: []
+  property var ownedGlideCombos: []
+  property var baseScrollEventDelay: null
   property real paneTop: 0
   property real paneBottom: 1080
   property int edgePushDir: 0
@@ -83,6 +86,7 @@ Item {
     blurEnabled = parsed.blurEnabled
     showGrip = parsed.showGrip
     followCursor = parsed.followCursor
+    shortcutsEnabled = parsed.shortcutsEnabled
     scrollMode = parsed.scrollMode
     slowScrollEnabled = parsed.slowScrollEnabled
     scrollSpeed = parsed.scrollSpeed
@@ -105,6 +109,7 @@ Item {
       blurEnabled: blurEnabled,
       showGrip: showGrip,
       followCursor: followCursor,
+      shortcutsEnabled: shortcutsEnabled,
       scrollMode: scrollMode,
       slowScrollEnabled: slowScrollEnabled,
       scrollSpeed: Math.round(scrollSpeed * 100) / 100,
@@ -182,8 +187,10 @@ Item {
     if (!active) {
       adjusting = false
       syncSlowScroll()
+      syncBlurSettings()
       return
     }
+    syncBlurSettings()
     syncSlowScroll()
     if (!activateProcess.running) activateProcess.running = true
   }
@@ -229,6 +236,8 @@ Item {
     var want = !!value
     if (blurEnabled === want) return
     blurEnabled = want
+    applyLayerRules()
+    syncBlurSettings()
     scheduleSave()
   }
 
@@ -243,6 +252,14 @@ Item {
     var want = !!value
     if (followCursor === want) return
     followCursor = want
+    scheduleSave()
+  }
+
+  function setShortcutsEnabled(value) {
+    var want = !!value
+    if (shortcutsEnabled === want) return
+    shortcutsEnabled = want
+    syncOptInShortcuts()
     scheduleSave()
   }
 
@@ -277,27 +294,88 @@ Item {
     Quickshell.execDetached(["hyprctl", "eval", luaCode])
   }
 
-  function applyRuntimeHyprlandSetup() {
-    runHyprEval(Model.buildRuntimeSetupLua(blurEnabled))
+  function applyLayerRules() {
+    runHyprEval(Model.buildLayerRulesLua(blurEnabled))
+  }
+
+  function syncOptInShortcuts() {
+    if (shortcutsEnabled) {
+      if (ownedShortcutCombos.length === 0 && !shortcutsCaptureProcess.running) {
+        shortcutsCaptureProcess.running = true
+      }
+      return
+    }
+    if (ownedShortcutCombos.length > 0) {
+      var unbindCode = Model.buildUnbindListLua(ownedShortcutCombos)
+      ownedShortcutCombos = []
+      runHyprEval(unbindCode)
+    }
+  }
+
+  function applyCapturedShortcutsBinds(raw) {
+    if (!shortcutsEnabled || ownedShortcutCombos.length > 0) return
+    var trimmed = String(raw || "").trim()
+    if (!trimmed) return
+    try {
+      var parsed = JSON.parse(trimmed)
+      var freeSpecs = Model.selectFreeBindings(Model.OPT_IN_SHORTCUTS, parsed)
+      if (freeSpecs.length === 0) return
+      var combos = []
+      for (var i = 0; i < freeSpecs.length; i++) combos.push(freeSpecs[i].combo)
+      ownedShortcutCombos = combos
+      runHyprEval(Model.buildBindListLua(freeSpecs))
+    } catch (e) {}
+  }
+
+  function syncBlurSettings() {
+    if (active && blurEnabled) {
+      if (blurBaseline) {
+        runHyprEval(Model.buildBlurEnableLua(blurBaseline))
+      } else if (!blurCaptureProcess.running) {
+        blurCaptureProcess.running = true
+      }
+      return
+    }
+    if (blurBaseline) {
+      var restoreCode = Model.buildBlurRestoreLua(blurBaseline)
+      blurBaseline = null
+      runHyprEval(restoreCode)
+    }
+  }
+
+  function applyCapturedBlurBaseline(raw) {
+    var parsed = Model.parseBlurBaseline(raw)
+    if (!parsed) return
+    if (active && blurEnabled) {
+      blurBaseline = parsed
+      runHyprEval(Model.buildBlurEnableLua(blurBaseline))
+    }
+  }
+
+  function releaseGlideBindings() {
+    if (ownedGlideCombos.length === 0 && baseScrollEventDelay === null) return
+    var disableCode = Model.buildGlideDisableLua(ownedGlideCombos, baseScrollEventDelay)
+    ownedGlideCombos = []
+    baseScrollEventDelay = null
+    runHyprEval(disableCode)
+  }
+
+  function releaseSlowScrollBaseline() {
+    if (!scrollBaseline) return
+    var restoreCode = Model.buildScrollRestoreLua(scrollBaseline)
+    scrollBaseline = null
+    runHyprEval(restoreCode)
   }
 
   function syncSlowScroll() {
     if (active && slowScrollEnabled) {
       if (scrollMode === "glide") {
-        if (scrollBaseline) {
-          var restoreSlow = Model.buildScrollRestoreLua(scrollBaseline)
-          scrollBaseline = null
-          runHyprEval(restoreSlow)
-        }
-        if (!glideBound) {
-          glideBound = true
-          runHyprEval(Model.buildGlideEnableLua(18))
+        releaseSlowScrollBaseline()
+        if (ownedGlideCombos.length === 0 && !glideCaptureProcess.running) {
+          glideCaptureProcess.running = true
         }
       } else {
-        if (glideBound) {
-          glideBound = false
-          runHyprEval(Model.buildGlideDisableLua(baseScrollEventDelay))
-        }
+        releaseGlideBindings()
         if (scrollBaseline) {
           runHyprEval(Model.buildScrollApplyLua(scrollBaseline, scrollSpeed))
         } else if (!scrollCaptureProcess.running) {
@@ -306,21 +384,28 @@ Item {
       }
       return
     }
-    if (glideBound) {
-      glideBound = false
-      runHyprEval(Model.buildGlideDisableLua(baseScrollEventDelay))
+    releaseGlideBindings()
+    releaseSlowScrollBaseline()
+  }
+
+  function applyCapturedGlideSnapshot(raw) {
+    var snapshot = Model.parseGlideSnapshot(raw)
+    if (!snapshot || !active || !slowScrollEnabled || scrollMode !== "glide") return
+    if (ownedGlideCombos.length > 0) return
+    var freeGlide = Model.selectFreeBindings(Model.GLIDE_SHORTCUTS, snapshot.binds)
+    if (freeGlide.length !== 2) {
+      if (!scrollCaptureProcess.running && !scrollBaseline) scrollCaptureProcess.running = true
+      return
     }
-    if (scrollBaseline) {
-      var restoreCode = Model.buildScrollRestoreLua(scrollBaseline)
-      scrollBaseline = null
-      runHyprEval(restoreCode)
-    }
+    baseScrollEventDelay = snapshot.scrollEventDelay
+    ownedGlideCombos = [freeGlide[0].combo, freeGlide[1].combo]
+    runHyprEval(Model.buildGlideEnableLua(freeGlide, 18))
   }
 
   function applyCapturedScrollBaseline(raw) {
     var parsed = Model.parseScrollBaseline(raw)
     if (!parsed) return
-    if (active && slowScrollEnabled && scrollMode === "slow") {
+    if (active && slowScrollEnabled && (scrollMode === "slow" || ownedGlideCombos.length === 0)) {
       scrollBaseline = parsed
       runHyprEval(Model.buildScrollApplyLua(scrollBaseline, scrollSpeed))
     }
@@ -497,6 +582,8 @@ Item {
       blurEnabled: blurEnabled,
       showGrip: showGrip,
       followCursor: followCursor,
+      shortcutsEnabled: shortcutsEnabled,
+      ownedShortcuts: ownedShortcutCombos.length,
       scrollMode: scrollMode,
       slowScrollEnabled: slowScrollEnabled,
       scrollSpeed: scrollSpeed
@@ -504,16 +591,18 @@ Item {
   }
 
   Component.onDestruction: {
-    if (glideBound) {
-      glideBound = false
-      runHyprEval(Model.buildGlideDisableLua(baseScrollEventDelay))
+    releaseGlideBindings()
+    releaseSlowScrollBaseline()
+    if (blurBaseline) {
+      var blurRestore = Model.buildBlurRestoreLua(blurBaseline)
+      blurBaseline = null
+      runHyprEval(blurRestore)
     }
-    if (scrollBaseline) {
-      var restoreCode = Model.buildScrollRestoreLua(scrollBaseline)
-      scrollBaseline = null
-      runHyprEval(restoreCode)
+    if (ownedShortcutCombos.length > 0) {
+      var unbindOwned = Model.buildUnbindListLua(ownedShortcutCombos)
+      ownedShortcutCombos = []
+      runHyprEval(unbindOwned)
     }
-    runHyprEval(Model.buildRuntimeCleanupLua())
   }
 
   Component.onCompleted: {
@@ -530,15 +619,23 @@ Item {
     }
     applyStateObject(Model.defaultState(screenWidth, screenHeight))
     stateLoaded = true
-    applyRuntimeHyprlandSetup()
+    applyLayerRules()
   }
 
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      if (event && event.name === "configreloaded") {
-        root.applyRuntimeHyprlandSetup()
-        if (root.active) root.syncSlowScroll()
+      if (!event || event.name !== "configreloaded") return
+      root.ownedShortcutCombos = []
+      root.ownedGlideCombos = []
+      root.baseScrollEventDelay = null
+      root.scrollBaseline = null
+      root.blurBaseline = null
+      root.applyLayerRules()
+      if (root.shortcutsEnabled) root.syncOptInShortcuts()
+      if (root.active) {
+        root.syncBlurSettings()
+        root.syncSlowScroll()
       }
     }
   }
@@ -552,6 +649,8 @@ Item {
     onLoaded: {
       root.applyStateObject(Model.parseStateJson(text(), root.screenWidth, root.screenHeight))
       root.stateLoaded = true
+      root.applyLayerRules()
+      root.syncOptInShortcuts()
     }
   }
 
@@ -594,6 +693,48 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.applyCursorOutput(text)
+    }
+  }
+
+  Process {
+    id: shortcutsCaptureProcess
+    command: ["hyprctl", "binds", "-j"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyCapturedShortcutsBinds(text)
+    }
+  }
+
+  Process {
+    id: blurCaptureProcess
+    command: [
+      "bash",
+      "-c",
+      "en=$(hyprctl getoption decoration:blur:enabled -j 2>/dev/null | jq -r '.bool // false'); "
+        + "pr_raw=$(hyprctl getoption decoration:blur:proportional -j 2>/dev/null || true); "
+        + "has_pr=$(jq -r 'if has(\"bool\") then true else false end' <<<\"$pr_raw\" 2>/dev/null || echo false); "
+        + "pr=$(jq -r '.bool // false' <<<\"$pr_raw\" 2>/dev/null || echo false); "
+        + "jq -cn --argjson en \"${en:-false}\" --argjson pr \"${pr:-false}\" --argjson hp \"${has_pr:-false}\" "
+        + "'{enabled: $en, proportional: $pr, hasProportional: $hp}'"
+    ]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyCapturedBlurBaseline(text)
+    }
+  }
+
+  Process {
+    id: glideCaptureProcess
+    command: [
+      "bash",
+      "-c",
+      "d=$(hyprctl getoption binds:scroll_event_delay -j 2>/dev/null | jq -r '.int // 300'); "
+        + "b=$(hyprctl binds -j 2>/dev/null || echo '[]'); "
+        + "jq -cn --arg d \"$d\" --argjson b \"${b:-[]}\" '{scrollEventDelay: ($d | tonumber? // 300), binds: $b}'"
+    ]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyCapturedGlideSnapshot(text)
     }
   }
 
@@ -700,6 +841,14 @@ Item {
       else if (val === "off" || val === "false") root.setShowGrip(false)
       else root.setShowGrip(!root.showGrip)
       return root.showGrip ? "on" : "off"
+    }
+
+    function shortcuts(stateArg: string): string {
+      var val = String(stateArg || "toggle").toLowerCase()
+      if (val === "on" || val === "true") root.setShortcutsEnabled(true)
+      else if (val === "off" || val === "false") root.setShortcutsEnabled(false)
+      else root.setShortcutsEnabled(!root.shortcutsEnabled)
+      return root.shortcutsEnabled ? "on" : "off"
     }
 
     function lines(count: string): string {

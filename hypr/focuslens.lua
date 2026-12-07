@@ -1,6 +1,6 @@
 local M = {}
 
-M.VERSION = "1.0.0"
+M.VERSION = "1.0.1"
 
 M.DEFAULTS = {
   enabled = true,
@@ -102,7 +102,6 @@ function M.setup(user)
     return nil
   end
 
-  _G._focuslens_user_configured = true
   local s = M.resolve(user)
   if not s.enabled then
     return s

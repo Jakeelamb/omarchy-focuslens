@@ -252,16 +252,52 @@ const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
   assert.equal(ctx.glideStepPx(0.08, 28), 11)
   assert.equal(ctx.glideStepPx(1.0, 28), 53)
 
-  const enableGlide = ctx.buildGlideEnableLua(18)
+  const occupiedBinds = [
+    { modmask: 64, key: "R", submap: "" },
+    { modmask: 0, key: "mouse_down", submap: "other_submap" },
+    { modmask: 68, key: "mouse_up", submap: "" }
+  ]
+  assert.equal(ctx.isBindingOccupied(occupiedBinds, 64, "r"), true)
+  assert.equal(ctx.isBindingOccupied(occupiedBinds, 65, "r"), false)
+  assert.equal(ctx.isBindingOccupied(occupiedBinds, 0, "mouse_down"), false)
+
+  const freeOptIn = ctx.selectFreeBindings(ctx.OPT_IN_SHORTCUTS, occupiedBinds)
+  assert.equal(freeOptIn.length, ctx.OPT_IN_SHORTCUTS.length - 2)
+  assert.ok(!freeOptIn.some((s) => s.combo === "SUPER + R"))
+  assert.ok(!freeOptIn.some((s) => s.combo === "SUPER + CTRL + mouse_up"))
+
+  const bindLua = ctx.buildBindListLua(freeOptIn)
+  assert.ok(!bindLua.includes("hl.unbind"))
+  assert.ok(bindLua.includes('hl.bind("SUPER + SHIFT + R"'))
+
+  const unbindLua = ctx.buildUnbindListLua(["SUPER + SHIFT + R"])
+  assert.equal(unbindLua, 'hl.unbind("SUPER + SHIFT + R")')
+
+  const snapFree = ctx.parseGlideSnapshot(JSON.stringify({ scrollEventDelay: 250, binds: occupiedBinds }))
+  assert.equal(snapFree.scrollEventDelay, 250)
+  const freeGlide = ctx.selectFreeBindings(ctx.GLIDE_SHORTCUTS, snapFree.binds)
+  assert.equal(freeGlide.length, 2)
+
+  const enableGlide = ctx.buildGlideEnableLua(freeGlide, 18)
   assert.ok(enableGlide.includes("scroll_event_delay = 18"))
+  assert.ok(!enableGlide.includes("hl.unbind"))
   assert.ok(enableGlide.includes('hl.bind("mouse_down"'))
   assert.ok(enableGlide.includes("focuslens glide 1"))
   assert.ok(enableGlide.includes("focuslens glide -1"))
 
-  const disableGlide = ctx.buildGlideDisableLua(300)
+  const occupiedWheel = [{ modmask: 0, key: "mouse_down", submap: "" }]
+  const blockedGlide = ctx.selectFreeBindings(ctx.GLIDE_SHORTCUTS, occupiedWheel)
+  assert.equal(blockedGlide.length, 1)
+  assert.equal(ctx.buildGlideEnableLua(blockedGlide, 18), "")
+
+  const disableGlide = ctx.buildGlideDisableLua(["mouse_down", "mouse_up"], 250)
   assert.ok(disableGlide.includes('hl.unbind("mouse_down")'))
   assert.ok(disableGlide.includes('hl.unbind("mouse_up")'))
-  assert.ok(disableGlide.includes("scroll_event_delay = 300"))
+  assert.ok(disableGlide.includes("scroll_event_delay = 250"))
+
+  const disableNone = ctx.buildGlideDisableLua([], 250)
+  assert.ok(!disableNone.includes("hl.unbind"))
+  assert.ok(disableNone.includes("scroll_event_delay = 250"))
 
   assert.ok(ctx.buildPageTurnLua(1).includes('key = "Page_Down"'))
   assert.ok(ctx.buildPageTurnLua(-1).includes('key = "Page_Up"'))
@@ -270,19 +306,20 @@ const sameObj = (a, b) => assert.deepEqual({ ...a }, b)
   assert.ok(stepMid > 115 && stepMid < 125)
   assert.equal(ctx.dampStep(199.9, 200, 0.016, 13.5), 200)
 
-  const runtimeSetup = ctx.buildRuntimeSetupLua(true)
-  assert.ok(runtimeSetup.includes("_G._focuslens_user_configured"))
-  assert.ok(runtimeSetup.includes("^omarchy-focuslens-blur$"))
-  assert.ok(runtimeSetup.includes('hl.bind("SUPER + R"'))
-  assert.ok(runtimeSetup.includes("decoration.blur.proportional"))
+  const layerLua = ctx.buildLayerRulesLua(true)
+  assert.ok(layerLua.includes("^omarchy-focuslens-blur$"))
+  assert.ok(!layerLua.includes("hl.bind"))
+  assert.ok(!layerLua.includes("hl.unbind"))
 
-  const runtimeSetupNoBlur = ctx.buildRuntimeSetupLua(false)
-  assert.ok(!runtimeSetupNoBlur.includes("decoration = { blur"))
-  assert.ok(runtimeSetupNoBlur.includes("blur = false"))
+  const blurOffBase = ctx.parseBlurBaseline(JSON.stringify({ enabled: false, proportional: false, hasProportional: true }))
+  assert.ok(ctx.buildBlurEnableLua(blurOffBase).includes("enabled = true"))
+  assert.ok(ctx.buildBlurEnableLua(blurOffBase).includes("proportional = true"))
+  assert.ok(ctx.buildBlurRestoreLua(blurOffBase).includes("enabled = false"))
+  assert.ok(ctx.buildBlurRestoreLua(blurOffBase).includes("proportional = false"))
 
-  const runtimeCleanup = ctx.buildRuntimeCleanupLua()
-  assert.ok(runtimeCleanup.includes('hl.unbind("SUPER + R")'))
-  assert.ok(runtimeCleanup.includes('hl.unbind("SUPER + CTRL + mouse_down")'))
+  const blurAlreadyOn = ctx.parseBlurBaseline(JSON.stringify({ enabled: true, proportional: true, hasProportional: true }))
+  assert.equal(ctx.buildBlurEnableLua(blurAlreadyOn), "")
+  assert.equal(ctx.buildBlurRestoreLua(blurAlreadyOn), "")
 }
 
 console.log("test_model.mjs: all assertions passed")

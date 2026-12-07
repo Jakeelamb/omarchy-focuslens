@@ -19,6 +19,7 @@ BarWidget {
   property bool previewBlur: true
   property bool previewGrip: true
   property bool previewFollow: false
+  property bool previewShortcuts: false
   property string previewScrollMode: "glide"
   property bool previewSlowScroll: true
   property real previewScrollSpeed: 0.30
@@ -37,6 +38,7 @@ BarWidget {
   readonly property bool lensBlur: focusService ? focusService.blurEnabled : previewBlur
   readonly property bool lensGrip: focusService ? focusService.showGrip : previewGrip
   readonly property bool lensFollow: focusService ? focusService.followCursor : previewFollow
+  readonly property bool lensShortcuts: focusService ? focusService.shortcutsEnabled : previewShortcuts
   readonly property string lensScrollMode: focusService ? focusService.scrollMode : previewScrollMode
   readonly property bool lensSlowScroll: focusService ? focusService.slowScrollEnabled : previewSlowScroll
   readonly property real lensScrollSpeed: focusService ? focusService.scrollSpeed : previewScrollSpeed
@@ -90,6 +92,11 @@ BarWidget {
   function setFollowValue(next) {
     if (focusService) focusService.setFollowCursor(next)
     else previewFollow = next
+  }
+
+  function setShortcutsValue(next) {
+    if (focusService) focusService.setShortcutsEnabled(next)
+    else previewShortcuts = next
   }
 
   function setSlowScrollValue(next) {
@@ -453,6 +460,29 @@ BarWidget {
             foreground: Commons.Color.popups.text
             accent: Commons.Color.accent
             onToggled: root.setFollowValue(!root.lensFollow)
+          }
+        }
+
+        Row {
+          width: parent.width
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("toggle.shortcuts")
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - shortcutsSwitch.implicitWidth
+          }
+
+          ToggleSwitch {
+            id: shortcutsSwitch
+            trackHeight: Style.space(18)
+            checked: root.lensShortcuts
+            foreground: Commons.Color.popups.text
+            accent: Commons.Color.accent
+            onToggled: root.setShortcutsValue(!root.lensShortcuts)
           }
         }
 

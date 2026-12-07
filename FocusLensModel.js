@@ -20,6 +20,7 @@ var DEFAULTS = {
   blurEnabled: true,
   showGrip: true,
   followCursor: false,
+  shortcutsEnabled: false,
   scrollMode: "glide",
   slowScrollEnabled: true,
   scrollSpeed: 0.30,
@@ -92,6 +93,7 @@ function defaultState(screenW, screenH) {
     blurEnabled: DEFAULTS.blurEnabled,
     showGrip: DEFAULTS.showGrip,
     followCursor: DEFAULTS.followCursor,
+    shortcutsEnabled: DEFAULTS.shortcutsEnabled,
     scrollMode: DEFAULTS.scrollMode,
     slowScrollEnabled: DEFAULTS.slowScrollEnabled,
     scrollSpeed: DEFAULTS.scrollSpeed,
@@ -132,6 +134,7 @@ function normalizeState(raw, screenW, screenH) {
     blurEnabled: typeof src.blurEnabled === "boolean" ? src.blurEnabled : base.blurEnabled,
     showGrip: typeof src.showGrip === "boolean" ? src.showGrip : base.showGrip,
     followCursor: typeof src.followCursor === "boolean" ? src.followCursor : base.followCursor,
+    shortcutsEnabled: typeof src.shortcutsEnabled === "boolean" ? src.shortcutsEnabled : base.shortcutsEnabled,
     scrollMode: scrollMode,
     slowScrollEnabled: typeof src.slowScrollEnabled === "boolean" ? src.slowScrollEnabled : base.slowScrollEnabled,
     scrollSpeed: scrollSpeed,
@@ -465,30 +468,143 @@ function buildScrollRestoreLua(baseline) {
   return parts.join("; ")
 }
 
+var OPT_IN_SHORTCUTS = [
+  { combo: "SUPER + R", modmask: 64, key: "r", cmd: "omarchy-shell -q focuslens toggle", desc: "Toggle FocusLens" },
+  { combo: "SUPER + SHIFT + R", modmask: 65, key: "r", cmd: "omarchy-shell -q focuslens adjust", desc: "Adjust FocusLens window" },
+  { combo: "SUPER + SHIFT + ALT + R", modmask: 73, key: "r", cmd: "omarchy-shell -q focuslens snap", desc: "Snap FocusLens to active pane" },
+  { combo: "SUPER + SHIFT + mouse_up", modmask: 65, key: "mouse_up", cmd: "omarchy-shell -q focuslens scrollMove -48", desc: "Move FocusLens up" },
+  { combo: "SUPER + SHIFT + mouse_down", modmask: 65, key: "mouse_down", cmd: "omarchy-shell -q focuslens scrollMove 48", desc: "Move FocusLens down" },
+  { combo: "SUPER + CTRL + mouse_up", modmask: 68, key: "mouse_up", cmd: "omarchy-shell -q focuslens scrollResize 28", desc: "Grow FocusLens height" },
+  { combo: "SUPER + CTRL + mouse_down", modmask: 68, key: "mouse_down", cmd: "omarchy-shell -q focuslens scrollResize -28", desc: "Shrink FocusLens height" }
+]
+
+var GLIDE_SHORTCUTS = [
+  { combo: "mouse_down", modmask: 0, key: "mouse_down", cmd: "omarchy-shell -q focuslens glide 1", desc: "FocusLens glide down" },
+  { combo: "mouse_up", modmask: 0, key: "mouse_up", cmd: "omarchy-shell -q focuslens glide -1", desc: "FocusLens glide up" }
+]
+
+function isBindingOccupied(existingBinds, modmask, key) {
+  if (!Array.isArray(existingBinds)) return true
+  var targetKey = String(key || "").toLowerCase()
+  for (var i = 0; i < existingBinds.length; i++) {
+    var b = existingBinds[i]
+    if (!b || (b.submap && String(b.submap) !== "")) continue
+    if (Number(b.modmask) === Number(modmask) && String(b.key || "").toLowerCase() === targetKey)
+      return true
+  }
+  return false
+}
+
+function selectFreeBindings(candidates, existingBinds) {
+  var free = []
+  if (!Array.isArray(candidates) || !Array.isArray(existingBinds)) return free
+  for (var i = 0; i < candidates.length; i++) {
+    var c = candidates[i]
+    if (!isBindingOccupied(existingBinds, c.modmask, c.key))
+      free.push(c)
+  }
+  return free
+}
+
 function glideStepPx(speed, lineHeight) {
   var s = clamp(finiteNumber(speed, DEFAULTS.scrollSpeed), 0.08, 1.0)
   var lh = clamp(finiteNumber(lineHeight, DEFAULTS.lineHeight), 16, 64)
   return Math.max(6, Math.round(lh * (0.25 + s * 1.65)))
 }
 
-function buildGlideEnableLua(delayMs) {
-  var delay = Math.round(clamp(finiteNumber(delayMs, 18), 8, 100))
+function buildLayerRulesLua(blurEnabled) {
+  var blurVal = blurEnabled ? "true" : "false"
   return [
-    "hl.config({ binds = { scroll_event_delay = " + delay + " } })",
-    'hl.unbind("mouse_down")',
-    'hl.unbind("mouse_up")',
-    'hl.bind("mouse_down", hl.dsp.exec_cmd("omarchy-shell -q focuslens glide 1"), { description = "FocusLens glide down" })',
-    'hl.bind("mouse_up", hl.dsp.exec_cmd("omarchy-shell -q focuslens glide -1"), { description = "FocusLens glide up" })'
+    'hl.layer_rule({ match = { namespace = "^omarchy-focuslens-blur$" }, blur = ' + blurVal + ', ignore_alpha = 0.04, no_anim = true, animation = "none" })',
+    'hl.layer_rule({ match = { namespace = "^omarchy-focuslens-plain$" }, blur = false, no_anim = true, animation = "none" })'
   ].join("; ")
 }
 
-function buildGlideDisableLua(baseDelayMs) {
-  var delay = Math.round(clamp(finiteNumber(baseDelayMs, 300), 10, 1000))
+function buildBindListLua(specs) {
+  if (!Array.isArray(specs) || specs.length === 0) return ""
+  var parts = []
+  for (var i = 0; i < specs.length; i++) {
+    var spec = specs[i]
+    parts.push('hl.bind("' + spec.combo + '", hl.dsp.exec_cmd("' + spec.cmd + '"), { description = "' + spec.desc + '" })')
+  }
+  return parts.join("; ")
+}
+
+function buildUnbindListLua(combos) {
+  if (!Array.isArray(combos) || combos.length === 0) return ""
+  var parts = []
+  for (var i = 0; i < combos.length; i++) {
+    parts.push('hl.unbind("' + combos[i] + '")')
+  }
+  return parts.join("; ")
+}
+
+function parseGlideSnapshot(text) {
+  if (!text || typeof text !== "string" || text.length > 262144) return null
+  try {
+    var parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.binds)) return null
+    var delay = Math.round(clamp(finiteNumber(parsed.scrollEventDelay, 300), 10, 1000))
+    return {
+      scrollEventDelay: delay,
+      binds: parsed.binds
+    }
+  } catch (e) {
+    return null
+  }
+}
+
+function parseBlurBaseline(text) {
+  if (!text || typeof text !== "string" || text.length > 8192) return null
+  try {
+    var parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object") return null
+    return {
+      enabled: parsed.enabled === true,
+      proportional: parsed.proportional === true,
+      hasProportional: parsed.hasProportional === true
+    }
+  } catch (e) {
+    return null
+  }
+}
+
+function buildBlurEnableLua(baseline) {
+  if (!baseline) return ""
+  var parts = []
+  if (!baseline.enabled) parts.push("enabled = true")
+  if (baseline.hasProportional && !baseline.proportional) parts.push("proportional = true")
+  if (parts.length === 0) return ""
+  return "hl.config({ decoration = { blur = { " + parts.join(", ") + " } } })"
+}
+
+function buildBlurRestoreLua(baseline) {
+  if (!baseline) return ""
+  var parts = []
+  if (!baseline.enabled) parts.push("enabled = false")
+  if (baseline.hasProportional && !baseline.proportional) parts.push("proportional = false")
+  if (parts.length === 0) return ""
+  return "hl.config({ decoration = { blur = { " + parts.join(", ") + " } } })"
+}
+
+function buildGlideEnableLua(freeGlideSpecs, delayMs) {
+  if (!Array.isArray(freeGlideSpecs) || freeGlideSpecs.length !== 2) return ""
+  var delay = Math.round(clamp(finiteNumber(delayMs, 18), 8, 100))
   return [
-    'hl.unbind("mouse_down")',
-    'hl.unbind("mouse_up")',
-    "hl.config({ binds = { scroll_event_delay = " + delay + " } })"
+    "hl.config({ binds = { scroll_event_delay = " + delay + " } })",
+    buildBindListLua(freeGlideSpecs)
   ].join("; ")
+}
+
+function buildGlideDisableLua(ownedCombos, baseDelayMs) {
+  var parts = []
+  var unbindPart = buildUnbindListLua(ownedCombos)
+  if (unbindPart) parts.push(unbindPart)
+  if (isFinite(Number(baseDelayMs))) {
+    var delay = Math.round(clamp(finiteNumber(baseDelayMs, 300), 10, 1000))
+    parts.push("hl.config({ binds = { scroll_event_delay = " + delay + " } })")
+  }
+  return parts.join("; ")
 }
 
 function buildPageTurnLua(direction) {
@@ -503,36 +619,4 @@ function dampStep(current, target, dtSeconds, lambda) {
   var diff = target - current
   if (Math.abs(diff) <= 0.15) return target
   return current + diff * (1 - Math.exp(-dt * rate))
-}
-
-function buildRuntimeSetupLua(blurEnabled) {
-  var blurVal = blurEnabled ? "true" : "false"
-  return [
-    'if _G._focuslens_user_configured then return end',
-    'hl.layer_rule({ match = { namespace = "^omarchy-focuslens-blur$" }, blur = ' + blurVal + ', ignore_alpha = 0.04, no_anim = true, animation = "none" })',
-    'hl.layer_rule({ match = { namespace = "^omarchy-focuslens-plain$" }, blur = false, no_anim = true, animation = "none" })',
-    blurEnabled
-      ? 'local cfg = { enabled = true, size = 5, passes = 2, new_optimizations = true, xray = false, noise = 0.01, brightness = 0.85, contrast = 1.0, vibrancy = 0.16, vibrancy_darkness = 0.25 }; if not hl.get_config or hl.get_config("decoration.blur.proportional") ~= nil then cfg.proportional = true end; hl.config({ decoration = { blur = cfg } })'
-      : '',
-    'hl.unbind("SUPER + R"); hl.bind("SUPER + R", hl.dsp.exec_cmd("omarchy-shell -q focuslens toggle"), { description = "Toggle FocusLens" })',
-    'hl.unbind("SUPER + SHIFT + R"); hl.bind("SUPER + SHIFT + R", hl.dsp.exec_cmd("omarchy-shell -q focuslens adjust"), { description = "Adjust FocusLens window" })',
-    'hl.unbind("SUPER + SHIFT + ALT + R"); hl.bind("SUPER + SHIFT + ALT + R", hl.dsp.exec_cmd("omarchy-shell -q focuslens snap"), { description = "Snap FocusLens to active pane" })',
-    'hl.unbind("SUPER + SHIFT + mouse_up"); hl.bind("SUPER + SHIFT + mouse_up", hl.dsp.exec_cmd("omarchy-shell -q focuslens scrollMove -48"), { description = "Move FocusLens up" })',
-    'hl.unbind("SUPER + SHIFT + mouse_down"); hl.bind("SUPER + SHIFT + mouse_down", hl.dsp.exec_cmd("omarchy-shell -q focuslens scrollMove 48"), { description = "Move FocusLens down" })',
-    'hl.unbind("SUPER + CTRL + mouse_up"); hl.bind("SUPER + CTRL + mouse_up", hl.dsp.exec_cmd("omarchy-shell -q focuslens scrollResize 28"), { description = "Grow FocusLens height" })',
-    'hl.unbind("SUPER + CTRL + mouse_down"); hl.bind("SUPER + CTRL + mouse_down", hl.dsp.exec_cmd("omarchy-shell -q focuslens scrollResize -28"), { description = "Shrink FocusLens height" })'
-  ].filter(function(part) { return part !== "" }).join("; ")
-}
-
-function buildRuntimeCleanupLua() {
-  return [
-    'if _G._focuslens_user_configured then return end',
-    'hl.unbind("SUPER + R")',
-    'hl.unbind("SUPER + SHIFT + R")',
-    'hl.unbind("SUPER + SHIFT + ALT + R")',
-    'hl.unbind("SUPER + SHIFT + mouse_up")',
-    'hl.unbind("SUPER + SHIFT + mouse_down")',
-    'hl.unbind("SUPER + CTRL + mouse_up")',
-    'hl.unbind("SUPER + CTRL + mouse_down")'
-  ].join("; ")
 }

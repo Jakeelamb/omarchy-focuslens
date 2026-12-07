@@ -22,6 +22,7 @@
   "toggle.blur": "Frosted glass blur",
   "toggle.grip": "Edge resize handles",
   "toggle.follow": "Follow cursor",
+  "toggle.shortcuts": "Default shortcuts (Super+R)",
   "toggle.slowScroll": "Smooth reading scroll",
   "action.adjust": "Adjust / Draw",
   "action.snap": "Snap to pane",
